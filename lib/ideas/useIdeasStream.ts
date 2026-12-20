@@ -31,7 +31,6 @@ const CARD_COLORS = [
 const PREFETCH_THRESHOLD = 3;
 const MAX_STORED_SEEN_IDS = 300;
 const MAX_STORED_SAMPLES = 20;
-const GLOBAL_FEEDBACK_KEY = "slopwop:feedback:global";
 
 type StreamEvent =
   | {
@@ -147,17 +146,15 @@ function recordSample(
 }
 
 function buildTasteProfile(
-  domainFeedback: StoredFeedback,
-  globalFeedback: StoredFeedback
+  domainFeedback: StoredFeedback
 ): TasteProfile | undefined {
-  const mergeSamples = (
-    primary: FeedbackSample[],
-    secondary: FeedbackSample[],
+  const dedupeSamples = (
+    samples: FeedbackSample[],
     limit: number
   ): FeedbackSample[] => {
     const seen = new Set<string>();
     const out: FeedbackSample[] = [];
-    for (const item of [...primary, ...secondary]) {
+    for (const item of samples) {
       const key = normalizeIdeaKey(item.idea);
       if (!key || seen.has(key)) continue;
       seen.add(key);
@@ -167,25 +164,16 @@ function buildTasteProfile(
     return out;
   };
 
-  const liked = mergeSamples(domainFeedback.liked, globalFeedback.liked, 8);
-  const rejected = mergeSamples(
-    domainFeedback.rejected,
-    globalFeedback.rejected,
-    12
-  );
+  const liked = dedupeSamples(domainFeedback.liked, 8);
+  const rejected = dedupeSamples(domainFeedback.rejected, 12);
 
-  const combinedScores: Record<string, number> = { ...globalFeedback.fieldScores };
-  for (const [field, score] of Object.entries(domainFeedback.fieldScores)) {
-    combinedScores[field] = (combinedScores[field] ?? 0) + score * 2;
-  }
-
-  const preferredFields = Object.entries(combinedScores)
+  const preferredFields = Object.entries(domainFeedback.fieldScores)
     .filter(([, score]) => score >= 1)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 6)
     .map(([field]) => field);
 
-  const dislikedFields = Object.entries(combinedScores)
+  const dislikedFields = Object.entries(domainFeedback.fieldScores)
     .filter(([, score]) => score <= -1)
     .sort((a, b) => a[1] - b[1])
     .slice(0, 6)
@@ -219,7 +207,6 @@ export function useIdeasStream() {
   const rawInputRef = useRef<string>("");
   const canonicalSlugRef = useRef<string>("");
   const domainFeedbackRef = useRef<StoredFeedback>(emptyFeedback());
-  const globalFeedbackRef = useRef<StoredFeedback>(emptyFeedback());
   const rejectionsSinceFetchRef = useRef(0);
 
   const startStream = useCallback(
@@ -245,10 +232,7 @@ export function useIdeasStream() {
           ...new Set([...seenIdsRef.current, ...queuedIds]),
         ].slice(-MAX_STORED_SEEN_IDS);
 
-        const taste = buildTasteProfile(
-          domainFeedbackRef.current,
-          globalFeedbackRef.current
-        );
+        const taste = buildTasteProfile(domainFeedbackRef.current);
 
         const res = await fetch("/api/ideas", {
           method: "POST",
@@ -412,7 +396,6 @@ export function useIdeasStream() {
       domainFeedbackRef.current = loadFeedback(
         getFeedbackStorageKey(initialSlug)
       );
-      globalFeedbackRef.current = loadFeedback(GLOBAL_FEEDBACK_KEY);
       rejectionsSinceFetchRef.current = 0;
       cardsRef.current = [];
       setCards([]);
@@ -446,14 +429,8 @@ export function useIdeasStream() {
         sample,
         direction
       );
-      globalFeedbackRef.current = recordSample(
-        globalFeedbackRef.current,
-        sample,
-        direction
-      );
 
       saveFeedback(getFeedbackStorageKey(slug), domainFeedbackRef.current);
-      saveFeedback(GLOBAL_FEEDBACK_KEY, globalFeedbackRef.current);
 
       if (direction === "right") {
         setSavedCount((c) => c + 1);
@@ -501,6 +478,7 @@ export function useIdeasStream() {
 
     rawInputRef.current = "";
     canonicalSlugRef.current = "";
+    domainFeedbackRef.current = emptyFeedback();
     colorIndexRef.current = 0;
     rejectionsSinceFetchRef.current = 0;
     cardsRef.current = [];

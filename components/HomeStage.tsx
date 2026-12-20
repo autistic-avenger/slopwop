@@ -20,8 +20,6 @@ export default function HomeStage() {
     detectedDomain,
     isStreaming,
     errorMessage,
-    savedCount,
-    passedCount,
     start,
     reset,
     recordSwipe,
@@ -173,11 +171,6 @@ export default function HomeStage() {
                   ? `Domain: ${detectedDomain}`
                   : "Detecting domain..."}
               </span>
-              {savedCount + passedCount > 0 && (
-                <span className="border border-black bg-black px-2.5 py-1 text-[11px] font-bold tracking-wide text-white uppercase">
-                  {savedCount} saved · {passedCount} passed
-                </span>
-              )}
             </div>
 
             <SwipeDeck
