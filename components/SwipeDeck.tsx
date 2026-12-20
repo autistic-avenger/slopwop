@@ -45,6 +45,18 @@ const PROMOTE_TRANSITION =
 const TILT_TRANSITION = "transform 140ms ease-out";
 const NEUTRAL_TILT = { x: 0, y: 0, z: 0 };
 
+const STACK_SLOTS = [
+  { y: 0, rot: 0, scale: 1, opacity: 1 },
+  { y: 26, rot: 2.5, scale: 0.985, opacity: 1 },
+  { y: 52, rot: -3, scale: 0.97, opacity: 1 },
+  { y: 78, rot: 3.5, scale: 0.955, opacity: 1 },
+  { y: 100, rot: -2, scale: 0.94, opacity: 0 },
+];
+
+function lerp(a: number, b: number, t: number) {
+  return a + (b - a) * t;
+}
+
 function getDragRotation(dx: number) {
   return Math.max(-22, Math.min(22, dx * 0.09));
 }
@@ -242,18 +254,17 @@ export default function SwipeDeck() {
     <div
       role="region"
       aria-label="Idea card stack"
-      className="animate-deck-enter motion-reduce:animate-none relative mx-auto mt-10 md:mt-12 h-95 sm:h-110 w-full max-w-sm"
+      className="animate-deck-enter motion-reduce:animate-none relative mx-auto mt-10 md:mt-12 mb-22 h-95 sm:h-105 w-full max-w-sm"
     >
       {deck.cards.map((card, index) => {
         const isTop = index === 0;
-        let transform =
-          "perspective(900px) translate3d(0, 26px, 0) rotateX(0deg) rotateY(0deg) rotate(0deg) scale(0.88)";
-        let opacity = 0;
-        let transition = "none";
-        let zIndex = 0;
+        const lastSlotIndex = STACK_SLOTS.length - 1;
+        let transform: string;
+        let opacity: number;
+        let transition: string;
+        const zIndex = Math.max(0, 40 - index * 10);
 
         if (isTop) {
-          zIndex = 30;
           opacity = 1;
           if (isDragging) {
             transform = `perspective(900px) translate3d(${drag.x}px, ${drag.y * 0.25}px, 0) rotateX(0deg) rotateY(0deg) rotate(${getDragRotation(drag.x)}deg) scale(1)`;
@@ -266,30 +277,17 @@ export default function SwipeDeck() {
               "perspective(900px) translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) rotate(0deg) scale(1)";
             transition = PROMOTE_TRANSITION;
           }
-        } else if (index === 1) {
-          zIndex = 20;
-          opacity = 1;
-          const y = 10 * (1 - progress);
-          const rot = 3 * (1 - progress);
-          const scale = 0.96 + 0.04 * progress;
+        } else {
+          const currentSlot = STACK_SLOTS[Math.min(index, lastSlotIndex)];
+          const targetSlot =
+            STACK_SLOTS[Math.max(0, Math.min(index - 1, lastSlotIndex))];
+          const y = lerp(currentSlot.y, targetSlot.y, progress);
+          const rot = lerp(currentSlot.rot, targetSlot.rot, progress);
+          const scale = lerp(currentSlot.scale, targetSlot.scale, progress);
+          opacity = lerp(currentSlot.opacity, targetSlot.opacity, progress);
           transform = `perspective(900px) translate3d(0, ${y}px, 0) rotateX(0deg) rotateY(0deg) rotate(${rot}deg) scale(${scale})`;
-          transition = isDragging ? "none" : PROMOTE_TRANSITION;
-        } else if (index === 2) {
-          zIndex = 10;
-          opacity = 1;
-          const y = 20 - 10 * progress;
-          const rot = -3.5 + 6.5 * progress;
-          const scale = 0.92 + 0.04 * progress;
-          transform = `perspective(900px) translate3d(0, ${y}px, 0) rotateX(0deg) rotateY(0deg) rotate(${rot}deg) scale(${scale})`;
-          transition = isDragging ? "none" : PROMOTE_TRANSITION;
-        } else if (index === 3) {
-          zIndex = 0;
-          opacity = progress;
-          const y = 26 - 6 * progress;
-          const rot = -3.5 * progress;
-          const scale = 0.88 + 0.04 * progress;
-          transform = `perspective(900px) translate3d(0, ${y}px, 0) rotateX(0deg) rotateY(0deg) rotate(${rot}deg) scale(${scale})`;
-          transition = isDragging ? "none" : PROMOTE_TRANSITION;
+          transition =
+            isDragging || index >= lastSlotIndex ? "none" : PROMOTE_TRANSITION;
         }
 
         return (
@@ -324,7 +322,7 @@ export default function SwipeDeck() {
             : Math.min(item.startRot - 24, -24);
 
         const style = {
-          zIndex: 40 + idx,
+          zIndex: 50 + idx,
           ["--start-x"]: `${item.startX}px`,
           ["--start-y"]: `${item.startY}px`,
           ["--start-rot"]: `${item.startRot}deg`,
