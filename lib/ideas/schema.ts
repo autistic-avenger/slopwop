@@ -1,0 +1,103 @@
+export interface RawIdea {
+  field: string;
+  idea: string;
+  stack: string;
+}
+
+export interface IdeaCard extends RawIdea {
+  id: string;
+}
+
+export interface IdeasApiResponse {
+  ideas: IdeaCard[];
+  domainSlug: string;
+  source: "cache" | "openrouter";
+}
+
+const MAX_DOMAIN_LENGTH = 120;
+const MAX_SLUG_LENGTH = 80;
+const MAX_FIELD_LENGTH = 32;
+const MAX_IDEA_LENGTH = 260;
+const MAX_STACK_LENGTH = 120;
+
+export function sanitizeDomainInput(input: string): string {
+  return input
+    .replace(/[\u0000-\u001f\u007f<>]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_DOMAIN_LENGTH);
+}
+
+export function normalizeDomainSlug(input: string): string {
+  const cleaned = sanitizeDomainInput(input)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, MAX_SLUG_LENGTH);
+
+  return cleaned || "general";
+}
+
+export function normalizeIdeaKey(idea: string): string {
+  return idea
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function createIdeaId(domainSlug: string, idea: string): string {
+  const input = `${domainSlug}:${normalizeIdeaKey(idea)}`;
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${domainSlug.slice(0, 24)}-${(hash >>> 0).toString(36)}`;
+}
+
+function clampText(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  if (cleaned.length <= maxLength) return cleaned;
+  return `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+export function parseIdeasPayload(
+  raw: unknown,
+  fallbackField: string
+): RawIdea[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && "ideas" in raw && Array.isArray(raw.ideas)
+      ? raw.ideas
+      : null;
+
+  if (!list) return [];
+
+  const seen = new Set<string>();
+  const results: RawIdea[] = [];
+
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+
+    const idea = clampText(record.idea, MAX_IDEA_LENGTH);
+    const stack = clampText(record.stack, MAX_STACK_LENGTH);
+    const field =
+      clampText(record.field, MAX_FIELD_LENGTH) ??
+      clampText(fallbackField, MAX_FIELD_LENGTH) ??
+      "Idea";
+
+    if (!idea || !stack) continue;
+
+    const dedupKey = normalizeIdeaKey(idea);
+    if (!dedupKey || seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    results.push({ field, idea, stack });
+  }
+
+  return results;
+}

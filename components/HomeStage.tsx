@@ -77,7 +77,7 @@ export default function HomeStage({ children }: HomeStageProps) {
         )}
       </div>
       <div className="w-full grow flex flex-col items-center">
-        {showDeck && <SwipeDeck />}
+        {showDeck && <SwipeDeck domain={activeDomain} />}
       </div>
     </div>
   );
