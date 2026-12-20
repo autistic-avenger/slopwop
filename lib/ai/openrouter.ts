@@ -1,13 +1,15 @@
 import { buildUserPrompt, IDEA_BATCH_SIZE, SYSTEM_PROMPT } from "@/lib/ai/prompts";
-import { parseIdeasPayload, type RawIdea } from "@/lib/ideas/schema";
+import {
+  normalizeIdeaKey,
+  parseIdeasPayload,
+  parseSingleIdea,
+  type RawIdea,
+} from "@/lib/ideas/schema";
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
-const DEFAULT_MODEL = "google/gemini-2.5-flash";
-const DEFAULT_FALLBACK_MODELS = [
-  "openai/gpt-4.1-mini",
-  "anthropic/claude-haiku-4.5",
-];
-const REQUEST_TIMEOUT_MS = 18_000;
+const DEFAULT_MODEL = "openai/gpt-4.1-mini";
+const DEFAULT_FALLBACK_MODELS = ["google/gemini-3.5-flash-lite"];
+const REQUEST_TIMEOUT_MS = 20_000;
 
 const RESPONSE_SCHEMA = {
   type: "json_schema",
@@ -54,10 +56,10 @@ export class OpenRouterRequestError extends Error {
   }
 }
 
-interface OpenRouterResponseBody {
+interface OpenRouterStreamChunk {
   choices?: Array<{
-    message?: {
-      content?: string | Array<{ type?: string; text?: string }>;
+    delta?: {
+      content?: string;
     };
   }>;
   error?: {
@@ -79,23 +81,13 @@ function getModelList(): string[] {
   return [...new Set([primary, ...fallbacks])];
 }
 
-function extractContentText(body: OpenRouterResponseBody): string {
-  const content = body.choices?.[0]?.message?.content;
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => (part && typeof part.text === "string" ? part.text : ""))
-      .join("");
-  }
-  return "";
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseJsonFromContent(text: string): unknown {
+function parseJsonFallback(text: string): unknown {
   const trimmed = text.trim();
-  if (!trimmed) {
-    throw new OpenRouterRequestError("OpenRouter returned an empty response.");
-  }
-
+  if (!trimmed) return null;
   try {
     return JSON.parse(trimmed);
   } catch {
@@ -108,20 +100,87 @@ function parseJsonFromContent(text: string): unknown {
     if (start !== -1 && end > start) {
       return JSON.parse(trimmed.slice(start, end + 1));
     }
-    throw new OpenRouterRequestError(
-      "Could not parse structured ideas JSON from OpenRouter."
-    );
+    return null;
   }
 }
 
-function sleep(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+class StreamingIdeaScanner {
+  private buffer = "";
+  private scanIndex = 0;
+  private depth = 0;
+  private inString = false;
+  private escape = false;
+  private objectStart = -1;
+  private fullText = "";
+
+  push(chunk: string): unknown[] {
+    this.fullText += chunk;
+    this.buffer += chunk;
+
+    const extracted: unknown[] = [];
+
+    for (let i = this.scanIndex; i < this.buffer.length; i++) {
+      const ch = this.buffer[i];
+
+      if (this.inString) {
+        if (this.escape) {
+          this.escape = false;
+        } else if (ch === "\\") {
+          this.escape = true;
+        } else if (ch === '"') {
+          this.inString = false;
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        this.inString = true;
+        continue;
+      }
+
+      if (ch === "{") {
+        this.depth++;
+        if (this.depth === 2) {
+          this.objectStart = i;
+        }
+      } else if (ch === "}") {
+        if (this.depth === 2 && this.objectStart !== -1) {
+          const slice = this.buffer.slice(this.objectStart, i + 1);
+          this.objectStart = -1;
+          try {
+            extracted.push(JSON.parse(slice));
+          } catch {
+            // Skip malformed partial slice; fallback parse handles end of stream.
+          }
+        }
+        if (this.depth > 0) {
+          this.depth--;
+        }
+      }
+    }
+
+    if (this.objectStart !== -1) {
+      this.buffer = this.buffer.slice(this.objectStart);
+      this.objectStart = 0;
+      this.scanIndex = this.buffer.length;
+    } else {
+      this.buffer = "";
+      this.scanIndex = 0;
+    }
+
+    return extracted;
+  }
+
+  getFullText() {
+    return this.fullText;
+  }
 }
 
-export async function generateIdeasFromOpenRouter(
+export async function streamIdeasFromOpenRouter(
   domain: string,
   avoidIdeas: string[] = [],
-  count: number = IDEA_BATCH_SIZE
+  count: number = IDEA_BATCH_SIZE,
+  onIdea?: (idea: RawIdea) => void
 ): Promise<RawIdea[]> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) {
@@ -134,6 +193,7 @@ export async function generateIdeasFromOpenRouter(
   const payload = {
     model: models[0],
     models: models.length > 1 ? models : undefined,
+    stream: true,
     temperature: 0.9,
     max_tokens: 1200,
     response_format: RESPONSE_SCHEMA,
@@ -148,6 +208,16 @@ export async function generateIdeasFromOpenRouter(
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const emitted: RawIdea[] = [];
+    const seen = new Set<string>();
+
+    const emitIfNew = (item: RawIdea) => {
+      const key = normalizeIdeaKey(item.idea);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      emitted.push(item);
+      onIdea?.(item);
+    };
 
     try {
       const res = await fetch(OPENROUTER_URL, {
@@ -164,34 +234,87 @@ export async function generateIdeasFromOpenRouter(
         cache: "no-store",
       });
 
-      const body = (await res.json().catch(() => ({}))) as OpenRouterResponseBody;
-
       if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as OpenRouterStreamChunk;
         const safeMsg =
           body.error?.message || `OpenRouter request failed (${res.status}).`;
         const retryable = res.status === 429 || res.status >= 500;
         if (retryable && attempt === 0) {
           lastError = new OpenRouterRequestError(safeMsg, res.status);
-          await sleep(400 + Math.random() * 300);
+          await sleep(300 + Math.random() * 250);
           continue;
         }
         throw new OpenRouterRequestError(safeMsg, res.status);
       }
 
-      const rawText = extractContentText(body);
-      const parsedJson = parseJsonFromContent(rawText);
-      const ideas = parseIdeasPayload(parsedJson, domain);
+      if (!res.body) {
+        throw new OpenRouterRequestError("OpenRouter returned an empty stream.");
+      }
 
-      if (ideas.length === 0) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      const scanner = new StreamingIdeaScanner();
+      let sseBuffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        let newlineIdx: number;
+
+        while ((newlineIdx = sseBuffer.indexOf("\n")) !== -1) {
+          const line = sseBuffer.slice(0, newlineIdx).trim();
+          sseBuffer = sseBuffer.slice(newlineIdx + 1);
+
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === "[DONE]") continue;
+
+          let parsedChunk: OpenRouterStreamChunk;
+          try {
+            parsedChunk = JSON.parse(data) as OpenRouterStreamChunk;
+          } catch {
+            continue;
+          }
+
+          if (parsedChunk.error?.message) {
+            throw new OpenRouterRequestError(parsedChunk.error.message, 502);
+          }
+
+          const delta = parsedChunk.choices?.[0]?.delta?.content;
+          if (!delta) continue;
+
+          const objects = scanner.push(delta);
+          for (const obj of objects) {
+            const valid = parseSingleIdea(obj, domain);
+            if (valid) emitIfNew(valid);
+          }
+        }
+      }
+
+      // Flush any remaining objects if the model omitted outer wrapping or closed late.
+      if (emitted.length === 0) {
+        const fallbackParsed = parseJsonFallback(scanner.getFullText());
+        for (const item of parseIdeasPayload(fallbackParsed, domain)) {
+          emitIfNew(item);
+        }
+      }
+
+      if (emitted.length === 0) {
         throw new OpenRouterRequestError(
           "OpenRouter did not return any valid ideas matching { field, idea, stack }."
         );
       }
 
-      return ideas;
+      return emitted;
     } catch (error) {
       if (error instanceof OpenRouterConfigError) {
         throw error;
+      }
+      if (emitted.length > 0) {
+        // Return already-streamed ideas instead of failing a partially succeeded stream.
+        return emitted;
       }
       if (error instanceof Error && error.name === "AbortError") {
         lastError = new OpenRouterRequestError(
@@ -208,7 +331,7 @@ export async function generateIdeasFromOpenRouter(
       }
 
       if (attempt === 0) {
-        await sleep(350 + Math.random() * 250);
+        await sleep(300 + Math.random() * 200);
         continue;
       }
     } finally {
@@ -220,4 +343,12 @@ export async function generateIdeasFromOpenRouter(
     lastError ??
     new OpenRouterRequestError("Failed to generate ideas from OpenRouter.", 502)
   );
+}
+
+export async function generateIdeasFromOpenRouter(
+  domain: string,
+  avoidIdeas: string[] = [],
+  count: number = IDEA_BATCH_SIZE
+): Promise<RawIdea[]> {
+  return streamIdeasFromOpenRouter(domain, avoidIdeas, count);
 }

@@ -8,15 +8,7 @@ import {
   type CSSProperties,
   type PointerEvent,
 } from "react";
-import {
-  normalizeDomainSlug,
-  type IdeaCard,
-  type IdeasApiResponse,
-} from "@/lib/ideas/schema";
-
-interface ColoredIdeaCard extends IdeaCard {
-  bg: string;
-}
+import type { ColoredIdeaCard } from "@/lib/ideas/useIdeasStream";
 
 interface ExitingCard {
   instanceId: number;
@@ -27,25 +19,15 @@ interface ExitingCard {
   startRot: number;
 }
 
-interface DeckState {
-  cards: ColoredIdeaCard[];
-  exiting: ExitingCard[];
-}
-
 interface SwipeDeckProps {
   domain: string;
+  cards: ColoredIdeaCard[];
+  isStreaming: boolean;
+  errorMessage: string | null;
+  onConsumeCard: (cardId: string) => void;
+  onRetry: () => void;
 }
 
-const CARD_COLORS = [
-  "bg-[#ffdf5d]",
-  "bg-[#ff9ec7]",
-  "bg-[#b8a9ff]",
-  "bg-[#ffad70]",
-  "bg-white",
-];
-
-const PREFETCH_THRESHOLD = 3;
-const MAX_STORED_SEEN_IDS = 300;
 const SWIPE_DISTANCE_THRESHOLD = 85;
 const SWIPE_VELOCITY_DISTANCE = 28;
 const SWIPE_VELOCITY_THRESHOLD = 0.35;
@@ -57,33 +39,6 @@ const NEUTRAL_TILT = { x: 0, y: 0, z: 0 };
 
 function getDragRotation(dx: number) {
   return Math.max(-22, Math.min(22, dx * 0.09));
-}
-
-function getSeenStorageKey(domain: string) {
-  return `slopwop:seen:${normalizeDomainSlug(domain)}`;
-}
-
-function loadSeenIds(domain: string): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(getSeenStorageKey(domain));
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    return new Set(parsed.filter((item): item is string => typeof item === "string"));
-  } catch {
-    return new Set();
-  }
-}
-
-function saveSeenIds(domain: string, seenIds: Set<string>) {
-  if (typeof window === "undefined") return;
-  try {
-    const recent = [...seenIds].slice(-MAX_STORED_SEEN_IDS);
-    window.localStorage.setItem(getSeenStorageKey(domain), JSON.stringify(recent));
-  } catch {
-    // Ignore storage quota or private-mode failures.
-  }
 }
 
 function CardFace({ card }: { card: ColoredIdeaCard }) {
@@ -182,9 +137,7 @@ function ErrorCard({
         <span className="inline-block border-2 border-black bg-black px-2.5 py-1 text-xs font-bold tracking-wide text-white uppercase">
           OpenRouter Error
         </span>
-        <p className="text-base/snug font-semibold text-black">
-          {message}
-        </p>
+        <p className="text-base/snug font-semibold text-black">{message}</p>
         <button
           type="button"
           onClick={onRetry}
@@ -197,110 +150,27 @@ function ErrorCard({
   );
 }
 
-export default function SwipeDeck({ domain }: SwipeDeckProps) {
-  const [deck, setDeck] = useState<DeckState>({ cards: [], exiting: [] });
+export default function SwipeDeck({
+  domain,
+  cards,
+  isStreaming,
+  errorMessage,
+  onConsumeCard,
+  onRetry,
+}: SwipeDeckProps) {
+  const [exiting, setExiting] = useState<ExitingCard[]>([]);
   const [drag, setDrag] = useState({ x: 0, y: 0 });
   const [tilt, setTilt] = useState(NEUTRAL_TILT);
   const [isDragging, setIsDragging] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const pointerIdRef = useRef<number | null>(null);
   const startRef = useRef({ x: 0, y: 0 });
   const lastSampleRef = useRef({ x: 0, t: 0 });
   const velocityRef = useRef(0);
   const swipeIdRef = useRef(0);
-  const colorIndexRef = useRef(0);
-  const fetchingRef = useRef(false);
-  const abortRef = useRef<AbortController | null>(null);
-  const seenIdsRef = useRef<Set<string>>(new Set());
   const cleanupTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
     new Map()
   );
-
-  const fetchBatch = useCallback(
-    async (queuedIds: string[] = []) => {
-      if (fetchingRef.current) return;
-      fetchingRef.current = true;
-
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      try {
-        const excludeIds = [
-          ...new Set([...seenIdsRef.current, ...queuedIds]),
-        ].slice(-MAX_STORED_SEEN_IDS);
-
-        const res = await fetch("/api/ideas", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ domain, excludeIds }),
-          signal: controller.signal,
-        });
-
-        const payload = (await res.json().catch(() => ({}))) as Partial<IdeasApiResponse> & {
-          error?: string;
-        };
-
-        if (!res.ok) {
-          throw new Error(payload.error || `Failed to load ideas (${res.status}).`);
-        }
-
-        const incoming = Array.isArray(payload.ideas) ? payload.ideas : [];
-        if (incoming.length === 0) {
-          throw new Error("No ideas were returned. Please retry.");
-        }
-
-        const colored: ColoredIdeaCard[] = incoming.map((item) => ({
-          ...item,
-          bg: CARD_COLORS[colorIndexRef.current++ % CARD_COLORS.length],
-        }));
-
-        setDeck((prev) => {
-          const existingIds = new Set(prev.cards.map((card) => card.id));
-          const unique = colored.filter((card) => !existingIds.has(card.id));
-          if (unique.length === 0 && prev.cards.length > 0) return prev;
-          return {
-            ...prev,
-            cards: [...prev.cards, ...(unique.length > 0 ? unique : colored)],
-          };
-        });
-        setErrorMessage(null);
-      } catch (error) {
-        if (error instanceof Error && error.name === "AbortError") {
-          return;
-        }
-        const message =
-          error instanceof Error ? error.message : "Failed to load ideas.";
-        setErrorMessage(message);
-      } finally {
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-          fetchingRef.current = false;
-          setIsLoading(false);
-        }
-      }
-    },
-    [domain]
-  );
-
-  useEffect(() => {
-    seenIdsRef.current = loadSeenIds(domain);
-    void fetchBatch();
-
-    return () => {
-      abortRef.current?.abort();
-      abortRef.current = null;
-      fetchingRef.current = false;
-    };
-  }, [domain, fetchBatch]);
-
-  useEffect(() => {
-    if (errorMessage || deck.cards.length === 0 || deck.cards.length > PREFETCH_THRESHOLD) {
-      return;
-    }
-    void fetchBatch(deck.cards.map((card) => card.id));
-  }, [deck.cards, errorMessage, fetchBatch]);
 
   const removeExiting = useCallback((instanceId: number) => {
     const timer = cleanupTimersRef.current.get(instanceId);
@@ -308,19 +178,14 @@ export default function SwipeDeck({ domain }: SwipeDeckProps) {
       clearTimeout(timer);
       cleanupTimersRef.current.delete(instanceId);
     }
-    setDeck((prev) => {
-      if (!prev.exiting.some((item) => item.instanceId === instanceId)) {
-        return prev;
-      }
-      return {
-        ...prev,
-        exiting: prev.exiting.filter((item) => item.instanceId !== instanceId),
-      };
-    });
+    setExiting((prev) => prev.filter((item) => item.instanceId !== instanceId));
   }, []);
 
   const swipeCard = useCallback(
     (direction: "left" | "right", startX = 0, startY = 0, startRot = 0) => {
+      const first = cards[0];
+      if (!first) return;
+
       const prefersReducedMotion =
         typeof window !== "undefined" &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -331,41 +196,27 @@ export default function SwipeDeck({ domain }: SwipeDeckProps) {
       setTilt(NEUTRAL_TILT);
       setIsDragging(false);
 
-      setDeck((prev) => {
-        const [first, ...rest] = prev.cards;
-        if (!first) return prev;
-
-        seenIdsRef.current.add(first.id);
-        saveSeenIds(domain, seenIdsRef.current);
-
-        const nextExiting = prefersReducedMotion
-          ? prev.exiting
-          : [
-              ...prev.exiting,
-              {
-                instanceId,
-                card: first,
-                direction,
-                startX,
-                startY,
-                startRot,
-              },
-            ];
-
-        return {
-          cards: rest,
-          exiting: nextExiting,
-        };
-      });
-
       if (!prefersReducedMotion) {
+        setExiting((prev) => [
+          ...prev,
+          {
+            instanceId,
+            card: first,
+            direction,
+            startX,
+            startY,
+            startRot,
+          },
+        ]);
         const timer = setTimeout(() => {
           removeExiting(instanceId);
         }, FLY_OUT_FALLBACK_MS);
         cleanupTimersRef.current.set(instanceId, timer);
       }
+
+      onConsumeCard(first.id);
     },
-    [domain, removeExiting]
+    [cards, onConsumeCard, removeExiting]
   );
 
   useEffect(() => {
@@ -377,7 +228,7 @@ export default function SwipeDeck({ domain }: SwipeDeckProps) {
   }, []);
 
   useEffect(() => {
-    if (deck.cards.length === 0) return;
+    if (cards.length === 0) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
@@ -402,7 +253,7 @@ export default function SwipeDeck({ domain }: SwipeDeckProps) {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [deck.cards.length, swipeCard]);
+  }, [cards.length, swipeCard]);
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -474,15 +325,9 @@ export default function SwipeDeck({ domain }: SwipeDeckProps) {
     }
   };
 
-  const handleRetry = () => {
-    setErrorMessage(null);
-    setIsLoading(true);
-    void fetchBatch(deck.cards.map((card) => card.id));
-  };
-
-  if (deck.cards.length === 0) {
-    if (errorMessage && !isLoading) {
-      return <ErrorCard message={errorMessage} onRetry={handleRetry} />;
+  if (cards.length === 0) {
+    if (errorMessage && !isStreaming) {
+      return <ErrorCard message={errorMessage} onRetry={onRetry} />;
     }
     return <LoadingStack domain={domain} />;
   }
@@ -497,7 +342,7 @@ export default function SwipeDeck({ domain }: SwipeDeckProps) {
       aria-label={`Idea card stack for ${domain}`}
       className="animate-deck-enter motion-reduce:animate-none relative mx-auto mt-10 md:mt-12 h-95 sm:h-110 w-full max-w-sm"
     >
-      {deck.cards.map((card, index) => {
+      {cards.map((card, index) => {
         const isTop = index === 0;
         let transform =
           "perspective(900px) translate3d(0, 26px, 0) rotateX(0deg) rotateY(0deg) rotate(0deg) scale(0.88)";
@@ -570,7 +415,7 @@ export default function SwipeDeck({ domain }: SwipeDeckProps) {
         );
       })}
 
-      {deck.exiting.map((item, idx) => {
+      {exiting.map((item, idx) => {
         const endX = item.direction === "right" ? "120vw" : "-120vw";
         const endRot =
           item.direction === "right"

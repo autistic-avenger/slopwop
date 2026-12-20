@@ -64,6 +64,24 @@ function clampText(value: unknown, maxLength: number): string | null {
   return `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
+export function parseSingleIdea(
+  item: unknown,
+  fallbackField: string
+): RawIdea | null {
+  if (!item || typeof item !== "object") return null;
+  const record = item as Record<string, unknown>;
+
+  const idea = clampText(record.idea, MAX_IDEA_LENGTH);
+  const stack = clampText(record.stack, MAX_STACK_LENGTH);
+  const field =
+    clampText(record.field, MAX_FIELD_LENGTH) ??
+    clampText(fallbackField, MAX_FIELD_LENGTH) ??
+    "Idea";
+
+  if (!idea || !stack) return null;
+  return { field, idea, stack };
+}
+
 export function parseIdeasPayload(
   raw: unknown,
   fallbackField: string
@@ -80,23 +98,14 @@ export function parseIdeasPayload(
   const results: RawIdea[] = [];
 
   for (const item of list) {
-    if (!item || typeof item !== "object") continue;
-    const record = item as Record<string, unknown>;
+    const parsed = parseSingleIdea(item, fallbackField);
+    if (!parsed) continue;
 
-    const idea = clampText(record.idea, MAX_IDEA_LENGTH);
-    const stack = clampText(record.stack, MAX_STACK_LENGTH);
-    const field =
-      clampText(record.field, MAX_FIELD_LENGTH) ??
-      clampText(fallbackField, MAX_FIELD_LENGTH) ??
-      "Idea";
-
-    if (!idea || !stack) continue;
-
-    const dedupKey = normalizeIdeaKey(idea);
+    const dedupKey = normalizeIdeaKey(parsed.idea);
     if (!dedupKey || seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
-    results.push({ field, idea, stack });
+    results.push(parsed);
   }
 
   return results;

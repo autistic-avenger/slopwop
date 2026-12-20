@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import DomainPicker from "@/components/breadcrumbs/DomainPicker";
 import SwipeDeck from "@/components/SwipeDeck";
+import { useIdeasStream } from "@/lib/ideas/useIdeasStream";
 
 interface HomeStageProps {
   children: ReactNode;
@@ -17,6 +18,8 @@ export default function HomeStage({ children }: HomeStageProps) {
   const swapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const hasDomain = activeDomain.length > 0;
+  const { cards, isStreaming, errorMessage, start, markCardSeen, retry } =
+    useIdeasStream();
 
   useEffect(() => {
     return () => {
@@ -30,6 +33,7 @@ export default function HomeStage({ children }: HomeStageProps) {
     if (!domain || hasDomain) return;
 
     setActiveDomain(domain);
+    start(domain);
 
     const prefersReducedMotion =
       typeof window !== "undefined" &&
@@ -77,7 +81,16 @@ export default function HomeStage({ children }: HomeStageProps) {
         )}
       </div>
       <div className="w-full grow flex flex-col items-center">
-        {showDeck && <SwipeDeck domain={activeDomain} />}
+        {showDeck && (
+          <SwipeDeck
+            domain={activeDomain}
+            cards={cards}
+            isStreaming={isStreaming}
+            errorMessage={errorMessage}
+            onConsumeCard={markCardSeen}
+            onRetry={retry}
+          />
+        )}
       </div>
     </div>
   );
