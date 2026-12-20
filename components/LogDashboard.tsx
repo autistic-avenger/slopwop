@@ -377,7 +377,10 @@ export default function LogDashboard({ initialData }: LogDashboardProps) {
                       <td className="py-2 pr-3 font-bold">
                         {v.swipeCount} ({v.likeCount}/{v.passCount})
                       </td>
-                      <td className="py-2 whitespace-nowrap text-black/65">
+                      <td
+                        suppressHydrationWarning
+                        className="py-2 whitespace-nowrap text-black/65"
+                      >
                         {formatTime(v.lastSeenAt)}
                       </td>
                     </tr>
@@ -436,7 +439,10 @@ export default function LogDashboard({ initialData }: LogDashboardProps) {
                       <td className="py-2 pr-3 font-mono text-[10px] text-black/65">
                         {JSON.stringify(ev.meta).slice(0, 70)}
                       </td>
-                      <td className="py-2 whitespace-nowrap text-black/65">
+                      <td
+                        suppressHydrationWarning
+                        className="py-2 whitespace-nowrap text-black/65"
+                      >
                         {formatTime(ev.createdAt)}
                       </td>
                     </tr>

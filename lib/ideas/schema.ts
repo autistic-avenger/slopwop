@@ -100,10 +100,19 @@ export function parseSingleIdea(
   if (!item || typeof item !== "object") return null;
   const record = item as Record<string, unknown>;
 
-  const idea = clampText(record.idea, MAX_IDEA_LENGTH);
-  const stack = clampText(record.stack, MAX_STACK_LENGTH);
+  const rawIdea =
+    record.idea ?? record.pitch ?? record.description ?? record.summary;
+  const rawStackValue =
+    record.stack ?? record.tech_stack ?? record.techStack ?? record.technologies;
+  const rawStack = Array.isArray(rawStackValue)
+    ? rawStackValue.filter((v): v is string => typeof v === "string").join(", ")
+    : rawStackValue;
+  const rawField = record.field ?? record.category ?? record.sector;
+
+  const idea = clampText(rawIdea, MAX_IDEA_LENGTH);
+  const stack = clampText(rawStack, MAX_STACK_LENGTH);
   const field =
-    clampText(record.field, MAX_FIELD_LENGTH) ??
+    clampText(rawField, MAX_FIELD_LENGTH) ??
     clampText(fallbackField, MAX_FIELD_LENGTH) ??
     "Startup";
 

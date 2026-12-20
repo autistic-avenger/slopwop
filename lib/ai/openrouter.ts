@@ -12,8 +12,8 @@ const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_MODEL = "openai/gpt-4.1-mini";
 const DEFAULT_FALLBACK_MODELS = ["google/gemini-3.5-flash-lite"];
 const DEFAULT_FREE_FALLBACK_MODELS = [
-  "google/gemma-4-26b-a4b-it:free",
   "nvidia/nemotron-3.5-lightning:free",
+  "google/gemma-4-26b-a4b-it:free",
 ];
 const REQUEST_TIMEOUT_MS = 28_000;
 const PAID_COOLDOWN_MS = 5 * 60 * 1000;
@@ -269,8 +269,12 @@ export async function streamIdeasFromOpenRouter({
           model: activeFreeModel,
           stream: true,
           temperature: 0.9,
-          max_tokens: 1350,
+          max_tokens: 1800,
           response_format: { type: "json_object" as const },
+          // Disable hidden thinking on Nemotron so tokens go straight to JSON content.
+          ...(activeFreeModel.includes("nemotron")
+            ? { reasoning: { enabled: false } }
+            : {}),
           messages: [
             { role: "system", content: SYSTEM_PROMPT },
             {

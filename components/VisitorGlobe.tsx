@@ -38,21 +38,27 @@ export default function VisitorGlobe({ markers }: VisitorGlobeProps) {
       size: m.size,
     }));
 
-    const globe = createGlobe(canvas, {
-      devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
-      width: width * 2,
-      height: width * 2,
-      phi: phiRef.current,
-      theta: 0.25,
-      dark: 1,
-      diffuse: 1.4,
-      mapSamples: 16000,
-      mapBrightness: 6,
-      baseColor: [0.16, 0.22, 0.24],
-      markerColor: [1, 0.87, 0.36],
-      glowColor: [0.75, 0.97, 0.87],
-      markers: globeMarkers,
-    });
+    let globe: ReturnType<typeof createGlobe> | null = null;
+    try {
+      globe = createGlobe(canvas, {
+        devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+        width: width * 2,
+        height: width * 2,
+        phi: phiRef.current,
+        theta: 0.25,
+        dark: 1,
+        diffuse: 1.4,
+        mapSamples: 16000,
+        mapBrightness: 6,
+        baseColor: [0.16, 0.22, 0.24],
+        markerColor: [1, 0.87, 0.36],
+        glowColor: [0.75, 0.97, 0.87],
+        markers: globeMarkers,
+      });
+    } catch {
+      window.removeEventListener("resize", onResize);
+      return;
+    }
 
     const prefersReducedMotion = window.matchMedia(
       "(prefers-reduced-motion: reduce)"
@@ -63,7 +69,7 @@ export default function VisitorGlobe({ markers }: VisitorGlobeProps) {
       if (pointerInteracting.current === null && !prefersReducedMotion) {
         phiRef.current += 0.0045;
       }
-      globe.update({
+      globe?.update({
         phi: phiRef.current + pointerInteractionMovement.current,
         width: width * 2,
         height: width * 2,
@@ -74,7 +80,7 @@ export default function VisitorGlobe({ markers }: VisitorGlobeProps) {
 
     return () => {
       window.cancelAnimationFrame(frameId);
-      globe.destroy();
+      globe?.destroy();
       window.removeEventListener("resize", onResize);
     };
   }, [markers]);
