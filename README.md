@@ -19,6 +19,7 @@ Tinder-style swipe deck for startup-worthy, hackathon-winning ideas. Built with 
 2. Create a PostgreSQL database on [Neon](https://neon.tech) and copy its pooled `DATABASE_URL`.
 3. Import the repo into Vercel and add these environment variables:
    - `DATABASE_URL`
+   - `LOG_PASSWORD` (required to unlock `/log` and `/api/log`)
    - `OPENROUTER_API_KEY`
    - `OPENROUTER_MODEL` (default: `openai/gpt-4.1-mini`)
    - `OPENROUTER_FALLBACK_MODELS` (default: `google/gemini-3.5-flash-lite`)

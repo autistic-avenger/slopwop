@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useState } from "react";
 import VisitorGlobe from "@/components/VisitorGlobe";
 import type { LogDashboardData } from "@/lib/analytics/store";
@@ -104,6 +105,7 @@ const EVENT_BADGE_COLORS: Record<string, string> = {
 };
 
 export default function LogDashboard({ initialData }: LogDashboardProps) {
+  const router = useRouter();
   const [data, setData] = useState<LogDashboardData>(initialData);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -111,6 +113,10 @@ export default function LogDashboard({ initialData }: LogDashboardProps) {
     setIsRefreshing(true);
     try {
       const res = await fetch("/api/log", { cache: "no-store" });
+      if (res.status === 401) {
+        router.refresh();
+        return;
+      }
       if (res.ok) {
         const next = (await res.json()) as LogDashboardData;
         setData(next);
@@ -118,7 +124,12 @@ export default function LogDashboard({ initialData }: LogDashboardProps) {
     } finally {
       setIsRefreshing(false);
     }
-  }, []);
+  }, [router]);
+
+  const handleLogout = useCallback(async () => {
+    await fetch("/api/log/auth", { method: "DELETE" });
+    router.refresh();
+  }, [router]);
 
   const { summary } = data;
   const saveRate =
@@ -158,6 +169,13 @@ export default function LogDashboard({ initialData }: LogDashboardProps) {
               className="cursor-pointer rounded-none border-2 border-black bg-[#ffdf5d] px-4 py-2 text-xs font-bold tracking-wide text-black uppercase shadow-[3px_3px_0px_0px_#000] transition-all duration-150 hover:translate-0.5 hover:shadow-[1px_1px_0px_0px_#000] active:translate-0.75 active:shadow-none disabled:opacity-60"
             >
               {isRefreshing ? "Refreshing..." : "Refresh"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="cursor-pointer rounded-none border-2 border-black bg-[#ff9ec7] px-4 py-2 text-xs font-bold tracking-wide text-black uppercase shadow-[3px_3px_0px_0px_#000] transition-all duration-150 hover:translate-0.5 hover:shadow-[1px_1px_0px_0px_#000] active:translate-0.75 active:shadow-none"
+            >
+              Lock
             </button>
             <Link
               href="/"
