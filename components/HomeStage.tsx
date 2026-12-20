@@ -75,7 +75,11 @@ export default function HomeStage() {
   const displayDomain = detectedDomain || activeInput;
 
   return (
-    <div className="min-h-screen flex flex-col items-center px-4 py-4 md:py-7 linear-gradient-to-b overflow-x-clip">
+    <div
+      className={`h-dvh flex flex-col items-center px-4 py-3 md:py-7 linear-gradient-to-b overflow-x-clip overscroll-none ${
+        hasDomain ? "overflow-y-auto" : "overflow-y-hidden"
+      }`}
+    >
       <div
         aria-hidden="true"
         className={`w-full transition-[flex-grow] duration-900 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
@@ -140,7 +144,7 @@ export default function HomeStage() {
         )}
       </header>
 
-      <main className="w-full grow flex flex-col items-center">
+      <main className="min-h-0 w-full grow flex flex-col items-center">
         {showDeck && (
           <>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
