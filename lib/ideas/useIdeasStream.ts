@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getClientVisitorId } from "@/lib/analytics/client-id";
 import {
   normalizeDomainSlug,
   normalizeIdeaKey,
@@ -9,6 +10,7 @@ import {
   type SwipeDirection,
   type TasteProfile,
 } from "@/lib/ideas/schema";
+import { getSeedDomain } from "@/lib/ideas/seed";
 
 export interface ColoredIdeaCard extends IdeaCard {
   bg: string;
@@ -28,7 +30,8 @@ const CARD_COLORS = [
   "bg-white",
 ];
 
-const PREFETCH_THRESHOLD = 3;
+// Keep a deep rolling runway so rapid continuous swiping never hits a loading wall.
+const PREFETCH_THRESHOLD = 12;
 const MAX_STORED_SEEN_IDS = 300;
 const MAX_STORED_SAMPLES = 20;
 
@@ -207,7 +210,7 @@ export function useIdeasStream() {
   const rawInputRef = useRef<string>("");
   const canonicalSlugRef = useRef<string>("");
   const domainFeedbackRef = useRef<StoredFeedback>(emptyFeedback());
-  const rejectionsSinceFetchRef = useRef(0);
+  const lastPrefetchAtRef = useRef(0);
 
   const startStream = useCallback(
     async (
@@ -217,15 +220,12 @@ export function useIdeasStream() {
     ) => {
       if (!targetInput || fetchingRef.current) return;
       fetchingRef.current = true;
+      lastPrefetchAtRef.current = Date.now();
       setIsStreaming(true);
 
       const controller = new AbortController();
       abortRef.current = controller;
       let receivedCount = 0;
-
-      if (preferFresh) {
-        rejectionsSinceFetchRef.current = 0;
-      }
 
       try {
         const excludeIds = [
@@ -233,6 +233,7 @@ export function useIdeasStream() {
         ].slice(-MAX_STORED_SEEN_IDS);
 
         const taste = buildTasteProfile(domainFeedbackRef.current);
+        const visitorId = getClientVisitorId();
 
         const res = await fetch("/api/ideas", {
           method: "POST",
@@ -241,6 +242,7 @@ export function useIdeasStream() {
             Accept: "application/x-ndjson",
           },
           body: JSON.stringify({
+            visitorId,
             domain: targetInput,
             excludeIds,
             taste,
@@ -271,11 +273,10 @@ export function useIdeasStream() {
           setDetectedDomain(domain);
           if (slug && slug !== canonicalSlugRef.current) {
             canonicalSlugRef.current = slug;
-            const mergedSeen = new Set([
+            seenIdsRef.current = new Set([
               ...seenIdsRef.current,
               ...loadSeenIds(slug),
             ]);
-            seenIdsRef.current = mergedSeen;
             const storedDomain = loadFeedback(getFeedbackStorageKey(slug));
             domainFeedbackRef.current = {
               liked: [
@@ -302,13 +303,7 @@ export function useIdeasStream() {
             syncCanonicalDomain(event.domain, event.domainSlug);
             return;
           }
-          if (event.type === "meta") {
-            if (event.domain) {
-              syncCanonicalDomain(event.domain, event.domainSlug);
-            }
-            return;
-          }
-          if (event.type === "done") {
+          if (event.type === "meta" || event.type === "done") {
             if (event.domain) {
               syncCanonicalDomain(event.domain, event.domainSlug);
             }
@@ -349,7 +344,7 @@ export function useIdeasStream() {
           handleEvent(JSON.parse(trailing) as StreamEvent);
         }
 
-        if (receivedCount === 0) {
+        if (receivedCount === 0 && cardsRef.current.length === 0) {
           throw new Error("No ideas were returned. Please retry.");
         }
       } catch (error) {
@@ -358,7 +353,7 @@ export function useIdeasStream() {
         }
         const message =
           error instanceof Error ? error.message : "Failed to load ideas.";
-        if (receivedCount === 0) {
+        if (receivedCount === 0 && cardsRef.current.length === 0) {
           setErrorMessage(message);
         }
       } finally {
@@ -389,20 +384,43 @@ export function useIdeasStream() {
       fetchingRef.current = false;
 
       const initialSlug = normalizeDomainSlug(input);
+      const seenIds = loadSeenIds(initialSlug);
+      const seed = getSeedDomain(initialSlug);
+      const unseenSeeds = seed
+        ? seed.ideas.filter((item) => !seenIds.has(item.id))
+        : [];
+
       rawInputRef.current = input;
       canonicalSlugRef.current = initialSlug;
       colorIndexRef.current = 0;
-      seenIdsRef.current = loadSeenIds(initialSlug);
+      seenIdsRef.current = seenIds;
       domainFeedbackRef.current = loadFeedback(
         getFeedbackStorageKey(initialSlug)
       );
-      rejectionsSinceFetchRef.current = 0;
-      cardsRef.current = [];
-      setCards([]);
-      setDetectedDomain("");
       setSavedCount(0);
       setPassedCount(0);
       setErrorMessage(null);
+
+      if (unseenSeeds.length > 0) {
+        const hydrated: ColoredIdeaCard[] = unseenSeeds.map((item) => ({
+          ...item,
+          bg: CARD_COLORS[colorIndexRef.current++ % CARD_COLORS.length],
+        }));
+        cardsRef.current = hydrated;
+        setCards(hydrated);
+        setDetectedDomain(seed!.domain);
+        // Immediately top off from Neon/OpenRouter in the background for a 20+ card runway.
+        void startStream(
+          input,
+          hydrated.map((item) => item.id),
+          false
+        );
+        return;
+      }
+
+      cardsRef.current = [];
+      setCards([]);
+      setDetectedDomain("");
 
       void startStream(input);
     },
@@ -436,13 +454,13 @@ export function useIdeasStream() {
         setSavedCount((c) => c + 1);
       } else {
         setPassedCount((c) => c + 1);
-        rejectionsSinceFetchRef.current++;
       }
 
       void fetch("/api/feedback", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          visitorId: getClientVisitorId(),
           domainSlug: slug,
           ideaId: card.id,
           field: card.field,
@@ -452,19 +470,24 @@ export function useIdeasStream() {
         }),
         keepalive: true,
       }).catch(() => {
-        // Non-blocking feedback telemetry; localStorage remains source of truth in Phase 1.
+        // Non-blocking feedback write; localStorage stays in sync immediately.
       });
 
       const next = cardsRef.current.filter((item) => item.id !== card.id);
       cardsRef.current = next;
       setCards(next);
 
-      if (next.length <= PREFETCH_THRESHOLD && !fetchingRef.current) {
-        const preferFresh = rejectionsSinceFetchRef.current >= 2;
+      // Always keep a deep Neon-backed rolling buffer without blocking on slow LLM calls.
+      const cooledDown = Date.now() - lastPrefetchAtRef.current > 2500;
+      if (
+        next.length <= PREFETCH_THRESHOLD &&
+        !fetchingRef.current &&
+        (next.length <= 5 || cooledDown)
+      ) {
         void startStream(
           input,
           next.map((item) => item.id),
-          preferFresh
+          false
         );
       }
     },
@@ -480,7 +503,7 @@ export function useIdeasStream() {
     canonicalSlugRef.current = "";
     domainFeedbackRef.current = emptyFeedback();
     colorIndexRef.current = 0;
-    rejectionsSinceFetchRef.current = 0;
+    lastPrefetchAtRef.current = 0;
     cardsRef.current = [];
     setCards([]);
     setDetectedDomain("");
@@ -498,7 +521,7 @@ export function useIdeasStream() {
     void startStream(
       input,
       cardsRef.current.map((item) => item.id),
-      rejectionsSinceFetchRef.current > 0
+      false
     );
   }, [startStream]);
 

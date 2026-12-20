@@ -59,9 +59,6 @@ function DomainPicker({ onSubmitDomain }: DomainPickerProps) {
         ))}
       </div>
 
-      <p className="mt-1 text-xs font-medium text-black/55">
-        Paste a topic or full problem statement · Drag cards or use arrow keys
-      </p>
     </form>
   );
 }

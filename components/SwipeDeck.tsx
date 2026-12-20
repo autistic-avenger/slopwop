@@ -14,10 +14,23 @@ import type { ColoredIdeaCard } from "@/lib/ideas/useIdeasStream";
 interface ExitingCard {
   instanceId: number;
   card: ColoredIdeaCard;
-  direction: "left" | "right";
+  direction: SwipeDirection;
   startX: number;
   startY: number;
   startRot: number;
+}
+
+interface BurstEffect {
+  id: number;
+  direction: SwipeDirection;
+  sparks: Array<{
+    key: string;
+    x: number;
+    y: number;
+    rot: number;
+    color: string;
+    size: number;
+  }>;
 }
 
 interface SwipeDeckProps {
@@ -33,24 +46,88 @@ const SWIPE_DISTANCE_THRESHOLD = 85;
 const SWIPE_VELOCITY_DISTANCE = 28;
 const SWIPE_VELOCITY_THRESHOLD = 0.35;
 const FLY_OUT_FALLBACK_MS = 500;
+const BURST_CLEANUP_MS = 560;
 const PROMOTE_TRANSITION =
   "transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease-out";
 const TILT_TRANSITION = "transform 140ms ease-out";
 const NEUTRAL_TILT = { x: 0, y: 0, z: 0 };
 
+const SAVE_SPARK_COLORS = ["#10b981", "#ffdf5d", "#6ee7b7", "#000000"];
+const PASS_SPARK_COLORS = ["#ef4444", "#ff9ec7", "#ffdf5d", "#000000"];
+
 function getDragRotation(dx: number) {
   return Math.max(-22, Math.min(22, dx * 0.09));
 }
 
-function CardFace({ card }: { card: ColoredIdeaCard }) {
+function createBurst(id: number, direction: SwipeDirection): BurstEffect {
+  const palette = direction === "right" ? SAVE_SPARK_COLORS : PASS_SPARK_COLORS;
+  const count = direction === "right" ? 10 : 7;
+  const dirSign = direction === "right" ? 1 : -1;
+
+  const sparks = Array.from({ length: count }, (_, idx) => {
+    const spread = -1 + (idx / Math.max(1, count - 1)) * 2;
+    const distance = 65 + (idx % 3) * 32;
+    return {
+      key: `${id}-${idx}`,
+      x: dirSign * (distance + (idx % 2) * 26),
+      y: spread * 115 + (idx % 2 === 0 ? -18 : 14),
+      rot: dirSign * (70 + idx * 35),
+      color: palette[idx % palette.length],
+      size: idx % 3 === 0 ? 12 : 9,
+    };
+  });
+
+  return { id, direction, sparks };
+}
+
+function CardFace({
+  card,
+  dragX = 0,
+  showStamp = false,
+}: {
+  card: ColoredIdeaCard;
+  dragX?: number;
+  showStamp?: boolean;
+}) {
   const stackItems = card.stack
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean)
     .slice(0, 5);
 
+  const saveOpacity =
+    showStamp && dragX > 16 ? Math.min(1, (dragX - 16) / 70) : 0;
+  const passOpacity =
+    showStamp && dragX < -16 ? Math.min(1, (-dragX - 16) / 70) : 0;
+
   return (
-    <div className="flex h-full flex-col justify-between p-6 text-left">
+    <div className="relative flex h-full flex-col justify-between p-6 text-left">
+      {saveOpacity > 0 && (
+        <span
+          aria-hidden="true"
+          style={{
+            opacity: saveOpacity,
+            transform: `rotate(-12deg) scale(${0.85 + saveOpacity * 0.2})`,
+          }}
+          className="pointer-events-none absolute top-5 right-5 z-20 rounded-none border-2 border-black bg-[#34d399] px-3 py-1 text-sm font-extrabold tracking-widest text-black uppercase shadow-[3px_3px_0px_0px_#000]"
+        >
+          SAVE
+        </span>
+      )}
+
+      {passOpacity > 0 && (
+        <span
+          aria-hidden="true"
+          style={{
+            opacity: passOpacity,
+            transform: `rotate(12deg) scale(${0.85 + passOpacity * 0.2})`,
+          }}
+          className="pointer-events-none absolute top-5 left-5 z-20 rounded-none border-2 border-black bg-[#fb7185] px-3 py-1 text-sm font-extrabold tracking-widest text-black uppercase shadow-[3px_3px_0px_0px_#000]"
+        >
+          PASS
+        </span>
+      )}
+
       <div className="flex items-start justify-between gap-2">
         <span className="inline-block w-fit border-2 border-black bg-black px-2.5 py-1 text-xs font-bold tracking-wide text-white uppercase">
           {card.field}
@@ -160,6 +237,7 @@ export default function SwipeDeck({
   onRetry,
 }: SwipeDeckProps) {
   const [exiting, setExiting] = useState<ExitingCard[]>([]);
+  const [bursts, setBursts] = useState<BurstEffect[]>([]);
   const [drag, setDrag] = useState({ x: 0, y: 0 });
   const [tilt, setTilt] = useState(NEUTRAL_TILT);
   const [isDragging, setIsDragging] = useState(false);
@@ -172,6 +250,9 @@ export default function SwipeDeck({
   const cleanupTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
     new Map()
   );
+  const burstTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
 
   const removeExiting = useCallback((instanceId: number) => {
     const timer = cleanupTimersRef.current.get(instanceId);
@@ -182,8 +263,17 @@ export default function SwipeDeck({
     setExiting((prev) => prev.filter((item) => item.instanceId !== instanceId));
   }, []);
 
+  const removeBurst = useCallback((id: number) => {
+    const timer = burstTimersRef.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      burstTimersRef.current.delete(id);
+    }
+    setBursts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
   const swipeCard = useCallback(
-    (direction: "left" | "right", startX = 0, startY = 0, startRot = 0) => {
+    (direction: SwipeDirection, startX = 0, startY = 0, startRot = 0) => {
       const first = cards[0];
       if (!first) return;
 
@@ -209,22 +299,32 @@ export default function SwipeDeck({
             startRot,
           },
         ]);
+        setBursts((prev) => [...prev.slice(-4), createBurst(instanceId, direction)]);
+
         const timer = setTimeout(() => {
           removeExiting(instanceId);
         }, FLY_OUT_FALLBACK_MS);
         cleanupTimersRef.current.set(instanceId, timer);
+
+        const burstTimer = setTimeout(() => {
+          removeBurst(instanceId);
+        }, BURST_CLEANUP_MS);
+        burstTimersRef.current.set(instanceId, burstTimer);
       }
 
       onSwipeCard(first, direction);
     },
-    [cards, onSwipeCard, removeExiting]
+    [cards, onSwipeCard, removeBurst, removeExiting]
   );
 
   useEffect(() => {
     const timers = cleanupTimersRef.current;
+    const burstTimers = burstTimersRef.current;
     return () => {
       timers.forEach((timer) => clearTimeout(timer));
       timers.clear();
+      burstTimers.forEach((timer) => clearTimeout(timer));
+      burstTimers.clear();
     };
   }, []);
 
@@ -337,6 +437,13 @@ export default function SwipeDeck({
   const isTilting =
     !isDragging && (tilt.x !== 0 || tilt.y !== 0 || tilt.z !== 0);
 
+  const topShadowClass =
+    isDragging && drag.x > 30
+      ? "shadow-[7px_7px_0px_0px_#10b981]"
+      : isDragging && drag.x < -30
+        ? "shadow-[7px_7px_0px_0px_#ef4444]"
+        : "shadow-[6px_6px_0px_0px_#000]";
+
   return (
     <div
       role="region"
@@ -407,11 +514,17 @@ export default function SwipeDeck({
             }}
             className={`absolute inset-0 rounded-none border-2 border-black ${card.bg} ${
               isTop
-                ? "shadow-[6px_6px_0px_0px_#000] cursor-grab active:cursor-grabbing touch-pan-y select-none"
+                ? `${topShadowClass} cursor-grab active:cursor-grabbing touch-pan-y select-none`
                 : "shadow-[5px_5px_0px_0px_#000] pointer-events-none"
             }`}
           >
-            {index <= 2 && <CardFace card={card} />}
+            {index <= 2 && (
+              <CardFace
+                card={card}
+                dragX={isTop && isDragging ? drag.x : 0}
+                showStamp={isTop && isDragging}
+              />
+            )}
           </div>
         );
       })}
@@ -439,12 +552,48 @@ export default function SwipeDeck({
             aria-hidden="true"
             style={style}
             onAnimationEnd={() => removeExiting(item.instanceId)}
-            className={`animate-card-fly-out absolute inset-0 rounded-none border-2 border-black ${item.card.bg} shadow-[6px_6px_0px_0px_#000] pointer-events-none`}
+            className={`animate-card-fly-out absolute inset-0 rounded-none border-2 border-black ${item.card.bg} ${
+              item.direction === "right"
+                ? "shadow-[7px_7px_0px_0px_#10b981]"
+                : "shadow-[7px_7px_0px_0px_#ef4444]"
+            } pointer-events-none`}
           >
-            <CardFace card={item.card} />
+            <CardFace
+              card={item.card}
+              dragX={item.direction === "right" ? 120 : -120}
+              showStamp
+            />
           </div>
         );
       })}
+
+      {bursts.map((burst) => (
+        <div
+          key={burst.id}
+          aria-hidden="true"
+          className={`pointer-events-none absolute top-1/2 z-60 ${
+            burst.direction === "right" ? "right-2" : "left-2"
+          }`}
+        >
+          {burst.sparks.map((spark) => (
+            <span
+              key={spark.key}
+              style={
+                {
+                  width: spark.size,
+                  height: spark.size,
+                  backgroundColor: spark.color,
+                  ["--spark-x"]: `${spark.x}px`,
+                  ["--spark-y"]: `${spark.y}px`,
+                  ["--spark-rot"]: `${spark.rot}deg`,
+                } as CSSProperties
+              }
+              onAnimationEnd={() => removeBurst(burst.id)}
+              className="animate-swipe-spark absolute border border-black"
+            />
+          ))}
+        </div>
+      ))}
     </div>
   );
 }

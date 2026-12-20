@@ -11,8 +11,16 @@ import {
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_MODEL = "openai/gpt-4.1-mini";
 const DEFAULT_FALLBACK_MODELS = ["google/gemini-3.5-flash-lite"];
-const DEFAULT_FREE_FALLBACK_MODEL = "google/gemma-4-26b-a4b-it:free";
-const REQUEST_TIMEOUT_MS = 22_000;
+const DEFAULT_FREE_FALLBACK_MODELS = [
+  "google/gemma-4-26b-a4b-it:free",
+  "nvidia/nemotron-3.5-lightning:free",
+];
+const REQUEST_TIMEOUT_MS = 28_000;
+const PAID_COOLDOWN_MS = 5 * 60 * 1000;
+
+const globalForBilling = globalThis as typeof globalThis & {
+  __slopwopPaidExhaustedUntil?: number;
+};
 
 const RESPONSE_SCHEMA = {
   type: "json_schema",
@@ -234,26 +242,34 @@ export async function streamIdeasFromOpenRouter({
   }
 
   const models = getModelList();
-  const freeFallback =
-    process.env.OPENROUTER_FREE_FALLBACK_MODEL?.trim() ||
-    DEFAULT_FREE_FALLBACK_MODEL;
-  let useFreeFallback = false;
+  const freeRaw = process.env.OPENROUTER_FREE_FALLBACK_MODEL?.trim();
+  const freeFallbacks = freeRaw
+    ? [freeRaw, ...DEFAULT_FREE_FALLBACK_MODELS.filter((m) => m !== freeRaw)]
+    : DEFAULT_FREE_FALLBACK_MODELS;
+
+  const paidSkipped =
+    Date.now() < (globalForBilling.__slopwopPaidExhaustedUntil ?? 0);
+  const attempts: Array<{ freeModel: string | null }> = paidSkipped
+    ? freeFallbacks.map((m) => ({ freeModel: m }))
+    : [{ freeModel: null }, ...freeFallbacks.map((m) => ({ freeModel: m }))];
 
   let lastError: Error | null = null;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < attempts.length; attempt++) {
+    const activeFreeModel = attempts[attempt].freeModel;
+    const isLastAttempt = attempt === attempts.length - 1;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     const emitted: RawIdea[] = [];
     const seen = new Set<string>();
     let detectedDomain: string | null = null;
 
-    const payload = useFreeFallback
+    const payload = activeFreeModel
       ? {
-          model: freeFallback,
+          model: activeFreeModel,
           stream: true,
           temperature: 0.9,
-          max_tokens: 1100,
+          max_tokens: 1350,
           response_format: { type: "json_object" as const },
           messages: [
             { role: "system", content: SYSTEM_PROMPT },
@@ -268,7 +284,7 @@ export async function streamIdeasFromOpenRouter({
           models: models.length > 1 ? models : undefined,
           stream: true,
           temperature: 0.9,
-          max_tokens: 1100,
+          max_tokens: 1350,
           response_format: RESPONSE_SCHEMA,
           messages: [
             { role: "system", content: SYSTEM_PROMPT },
@@ -312,15 +328,17 @@ export async function streamIdeasFromOpenRouter({
         const body = (await res.json().catch(() => ({}))) as OpenRouterStreamChunk;
         const safeMsg =
           body.error?.message || `OpenRouter request failed (${res.status}).`;
-        if (res.status === 402 && !useFreeFallback && attempt === 0) {
-          useFreeFallback = true;
+        if (res.status === 402 && !activeFreeModel) {
+          globalForBilling.__slopwopPaidExhaustedUntil =
+            Date.now() + PAID_COOLDOWN_MS;
           lastError = new OpenRouterRequestError(safeMsg, res.status);
           continue;
         }
-        const retryable = res.status === 429 || res.status >= 500;
-        if (retryable && attempt === 0) {
+        const retryable =
+          res.status === 429 || res.status >= 500 || res.status === 404;
+        if (retryable && !isLastAttempt) {
           lastError = new OpenRouterRequestError(safeMsg, res.status);
-          await sleep(300 + Math.random() * 250);
+          await sleep(200 + Math.random() * 200);
           continue;
         }
         throw new OpenRouterRequestError(safeMsg, res.status);
@@ -422,8 +440,8 @@ export async function streamIdeasFromOpenRouter({
         );
       }
 
-      if (attempt === 0) {
-        await sleep(300 + Math.random() * 200);
+      if (!isLastAttempt) {
+        await sleep(200 + Math.random() * 200);
         continue;
       }
     } finally {

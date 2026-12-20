@@ -1,7 +1,7 @@
 import type { TasteProfile } from "@/lib/ideas/schema";
 
-export const PROMPT_VERSION = "v2.1";
-export const IDEA_BATCH_SIZE = 8;
+export const PROMPT_VERSION = "v2.2";
+export const IDEA_BATCH_SIZE = 10;
 
 export const SYSTEM_PROMPT = `You are a sharp technical cofounder, YC-caliber strategist, and repeat hackathon winner generating venture-worthy startup ideas for Slopwop.
 
