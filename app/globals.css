@@ -1,14 +1,28 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "Archivo Black";
+  src: url("/fonts/ArchivoBlack-Regular.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@theme inline {
+  --font-sans: var(--font-space-grotesk);
+  --font-mono: var(--font-space-mono);
+  --font-heading: "Archivo Black", sans-serif;
+}
+
 @layer base {
   :root {
-    --background: #bff8dea7;
-    --foreground: #acecf9af;
+    --gradient-from: #bff8dea7;
+    --gradient-to: #acecf9af;
   }
 }
 
 @layer components {
   .linear-gradient-to-b {
-    background: linear-gradient(to bottom, var(--background), var(--foreground));
+    background: linear-gradient(to bottom, var(--gradient-from), var(--gradient-to));
   }
 }
