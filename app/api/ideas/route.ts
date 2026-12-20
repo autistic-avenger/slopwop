@@ -3,12 +3,15 @@ import {
   OpenRouterRequestError,
 } from "@/lib/ai/openrouter";
 import { getIdeasBatch, streamIdeasBatch } from "@/lib/ideas/pool";
+import { parseTasteProfile } from "@/lib/ideas/schema";
 
 const MAX_EXCLUDE_IDS = 500;
 
 interface RequestPayload {
   domain?: unknown;
   excludeIds?: unknown;
+  taste?: unknown;
+  preferFresh?: unknown;
   stream?: unknown;
 }
 
@@ -54,6 +57,8 @@ export async function POST(request: Request) {
         .slice(-MAX_EXCLUDE_IDS)
     : [];
 
+  const taste = parseTasteProfile(body.taste);
+  const preferFresh = body.preferFresh === true;
   const clientKey = getClientKey(request);
   const wantsStream =
     body.stream === true ||
@@ -77,9 +82,14 @@ export async function POST(request: Request) {
           const result = await streamIdeasBatch({
             rawDomain: body.domain as string,
             excludeIds,
+            taste,
+            preferFresh,
             clientKey,
             onMeta: (meta) => {
               send({ type: "meta", ...meta });
+            },
+            onDomain: (info) => {
+              send({ type: "domain", ...info });
             },
             onIdea: (idea) => {
               send({ type: "idea", idea });
@@ -89,7 +99,13 @@ export async function POST(request: Request) {
           if (!result.ok) {
             send({ type: "error", error: result.error, status: result.status });
           } else {
-            send({ type: "done", count: result.count, source: result.source });
+            send({
+              type: "done",
+              domain: result.domain,
+              domainSlug: result.domainSlug,
+              count: result.count,
+              source: result.source,
+            });
           }
         } catch (error) {
           const info = getErrorInfo(error);
@@ -121,6 +137,8 @@ export async function POST(request: Request) {
     const result = await getIdeasBatch({
       rawDomain: body.domain,
       excludeIds,
+      taste,
+      preferFresh,
       clientKey,
     });
 

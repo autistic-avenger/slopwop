@@ -10,7 +10,7 @@ const spaceGrotesk = Space_Grotesk({
 
 export const metadata: Metadata = {
   title: "Slopwop",
-  description: "tinder for ai generated ideas",
+  description: "One man's slop is another man's startup.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

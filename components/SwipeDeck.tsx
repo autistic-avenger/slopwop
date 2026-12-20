@@ -8,6 +8,7 @@ import {
   type CSSProperties,
   type PointerEvent,
 } from "react";
+import type { SwipeDirection } from "@/lib/ideas/schema";
 import type { ColoredIdeaCard } from "@/lib/ideas/useIdeasStream";
 
 interface ExitingCard {
@@ -24,7 +25,7 @@ interface SwipeDeckProps {
   cards: ColoredIdeaCard[];
   isStreaming: boolean;
   errorMessage: string | null;
-  onConsumeCard: (cardId: string) => void;
+  onSwipeCard: (card: ColoredIdeaCard, direction: SwipeDirection) => void;
   onRetry: () => void;
 }
 
@@ -56,7 +57,7 @@ function CardFace({ card }: { card: ColoredIdeaCard }) {
         </span>
       </div>
 
-      <p className="my-auto py-4 text-lg/snug font-bold text-black sm:text-xl">
+      <p className="my-auto py-4 text-base/snug font-bold text-black sm:text-lg/snug">
         {card.idea}
       </p>
 
@@ -155,7 +156,7 @@ export default function SwipeDeck({
   cards,
   isStreaming,
   errorMessage,
-  onConsumeCard,
+  onSwipeCard,
   onRetry,
 }: SwipeDeckProps) {
   const [exiting, setExiting] = useState<ExitingCard[]>([]);
@@ -214,9 +215,9 @@ export default function SwipeDeck({
         cleanupTimersRef.current.set(instanceId, timer);
       }
 
-      onConsumeCard(first.id);
+      onSwipeCard(first, direction);
     },
-    [cards, onConsumeCard, removeExiting]
+    [cards, onSwipeCard, removeExiting]
   );
 
   useEffect(() => {

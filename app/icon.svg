@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Back card (pink, tilted) -->
+  <g transform="translate(36 33) rotate(11)">
+    <rect x="-18" y="-23" width="36" height="46" rx="2" fill="#ff9ec7" stroke="#000000" stroke-width="4.5" stroke-linejoin="round"/>
+  </g>
+  <!-- Hard offset shadow for front card -->
+  <rect x="13" y="13" width="34" height="44" rx="2" fill="#000000"/>
+  <!-- Front card (yellow) -->
+  <rect x="9" y="8" width="34" height="44" rx="2" fill="#ffdf5d" stroke="#000000" stroke-width="4.5" stroke-linejoin="round"/>
+  <!-- Bold 4-point spark icon inside front card -->
+  <path d="M26 17 L29.2 26.8 L39 30 L29.2 33.2 L26 43 L22.8 33.2 L13 30 L22.8 26.8 Z" fill="#000000" stroke="#000000" stroke-width="1.5" stroke-linejoin="round"/>
+</svg>
