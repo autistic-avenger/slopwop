@@ -9,47 +9,44 @@ import {
 } from "@/lib/ideas/schema";
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
-const DEFAULT_MODEL = "openai/gpt-4.1-mini";
-const DEFAULT_FALLBACK_MODELS = ["google/gemini-3.5-flash-lite"];
-const DEFAULT_FREE_FALLBACK_MODELS = [
-  "nvidia/nemotron-3.5-lightning:free",
+const DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning:free";
+const DEFAULT_FALLBACK_MODELS = [
   "google/gemma-4-26b-a4b-it:free",
+  "openai/gpt-4.1-mini",
+  "google/gemini-3.5-flash-lite",
+  "google/gemma-4-31b-it:free",
 ];
-const REQUEST_TIMEOUT_MS = 28_000;
-const PAID_COOLDOWN_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 25_000;
 
-const globalForBilling = globalThis as typeof globalThis & {
-  __slopwopPaidExhaustedUntil?: number;
+const COOLDOWN_404_MS = 60 * 60 * 1000; // dead model
+const COOLDOWN_402_MS = 5 * 60 * 1000; // out of paid credits
+const COOLDOWN_429_MS = 5 * 60 * 1000; // rate / daily free quota hit
+const COOLDOWN_5XX_MS = 45 * 1000; // transient provider spike
+
+const globalForCooldowns = globalThis as typeof globalThis & {
+  __slopwopModelCooldowns?: Map<string, number>;
 };
 
-const RESPONSE_SCHEMA = {
-  type: "json_schema",
-  json_schema: {
-    name: "slopwop_ideas",
-    strict: true,
-    schema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["domain", "ideas"],
-      properties: {
-        domain: { type: "string" },
-        ideas: {
-          type: "array",
-          items: {
-            type: "object",
-            additionalProperties: false,
-            required: ["field", "idea", "stack"],
-            properties: {
-              field: { type: "string" },
-              idea: { type: "string" },
-              stack: { type: "string" },
-            },
-          },
-        },
-      },
-    },
-  },
-} as const;
+function getCooldownMap(): Map<string, number> {
+  if (!globalForCooldowns.__slopwopModelCooldowns) {
+    globalForCooldowns.__slopwopModelCooldowns = new Map();
+  }
+  return globalForCooldowns.__slopwopModelCooldowns;
+}
+
+function setModelCooldown(model: string, durationMs: number) {
+  getCooldownMap().set(model, Date.now() + durationMs);
+}
+
+function isModelCoolingDown(model: string): boolean {
+  const until = getCooldownMap().get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    getCooldownMap().delete(model);
+    return false;
+  }
+  return true;
+}
 
 export class OpenRouterConfigError extends Error {
   constructor(message: string) {
@@ -68,252 +65,148 @@ export class OpenRouterRequestError extends Error {
   }
 }
 
-interface OpenRouterStreamChunk {
+interface OpenRouterCompletionBody {
   choices?: Array<{
-    delta?: {
-      content?: string;
+    message?: {
+      content?: string | Array<{ type?: string; text?: string }>;
     };
   }>;
   error?: {
     message?: string;
+    code?: number;
   };
 }
 
-function getModelList(): string[] {
-  const primary = process.env.OPENROUTER_MODEL?.trim() || DEFAULT_MODEL;
-  const fallbackRaw = process.env.OPENROUTER_FALLBACK_MODELS;
-  const fallbacks =
-    fallbackRaw !== undefined
-      ? fallbackRaw
-          .split(",")
-          .map((m) => m.trim())
-          .filter(Boolean)
-      : DEFAULT_FALLBACK_MODELS;
+function getCandidateModels(): string[] {
+  const envModels: string[] = [];
+  if (process.env.OPENROUTER_MODEL?.trim()) {
+    envModels.push(process.env.OPENROUTER_MODEL.trim());
+  }
+  if (process.env.OPENROUTER_FREE_FALLBACK_MODEL?.trim()) {
+    envModels.push(process.env.OPENROUTER_FREE_FALLBACK_MODEL.trim());
+  }
+  if (process.env.OPENROUTER_FALLBACK_MODELS?.trim()) {
+    for (const m of process.env.OPENROUTER_FALLBACK_MODELS.split(",")) {
+      const trimmed = m.trim();
+      if (trimmed) envModels.push(trimmed);
+    }
+  }
 
-  return [...new Set([primary, ...fallbacks])];
+  const combined = [...new Set([...envModels, DEFAULT_MODEL, ...DEFAULT_FALLBACK_MODELS])];
+  const ready = combined.filter((m) => !isModelCoolingDown(m));
+  // If every model is temporarily cooling down, try the primary free/default ones anyway.
+  return ready.length > 0 ? ready : combined.slice(0, 2);
+}
+
+function extractContentText(body: OpenRouterCompletionBody): string {
+  const content = body.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part.text === "string" ? part.text : ""))
+      .join("");
+  }
+  return "";
+}
+
+function parseJsonFromText(text: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced?.[1]) {
+      try {
+        return JSON.parse(fenced[1].trim());
+      } catch {
+        // Fall through to object extraction.
+      }
+    }
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    const arrStart = trimmed.indexOf("[");
+    const arrEnd = trimmed.lastIndexOf("]");
+    if (arrStart !== -1 && arrEnd > arrStart) {
+      try {
+        return JSON.parse(trimmed.slice(arrStart, arrEnd + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 }
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseJsonFallback(text: string): unknown {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced?.[1]) {
-      return JSON.parse(fenced[1].trim());
-    }
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start !== -1 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
-    }
-    return null;
-  }
-}
-
-class StreamingIdeaScanner {
-  private buffer = "";
-  private scanIndex = 0;
-  private depth = 0;
-  private inString = false;
-  private escape = false;
-  private objectStart = -1;
-  private fullText = "";
-  private domainEmitted = false;
-  private detectedDomain: string | null = null;
-
-  push(chunk: string): { domain: string | null; objects: unknown[] } {
-    this.fullText += chunk;
-    this.buffer += chunk;
-
-    let newDomain: string | null = null;
-    if (!this.domainEmitted && this.fullText.length <= 600) {
-      const match = this.fullText.match(/"domain"\s*:\s*"((?:\\.|[^"\\])*)"/);
-      if (match?.[1] !== undefined) {
-        try {
-          const decoded = JSON.parse(`"${match[1]}"`) as string;
-          const sanitized = sanitizeDetectedDomain(decoded);
-          if (sanitized) {
-            this.domainEmitted = true;
-            this.detectedDomain = sanitized;
-            newDomain = sanitized;
-          }
-        } catch {
-          // Wait for complete escaped sequence.
-        }
-      }
-    }
-
-    const extracted: unknown[] = [];
-
-    for (let i = this.scanIndex; i < this.buffer.length; i++) {
-      const ch = this.buffer[i];
-
-      if (this.inString) {
-        if (this.escape) {
-          this.escape = false;
-        } else if (ch === "\\") {
-          this.escape = true;
-        } else if (ch === '"') {
-          this.inString = false;
-        }
-        continue;
-      }
-
-      if (ch === '"') {
-        this.inString = true;
-        continue;
-      }
-
-      if (ch === "{") {
-        this.depth++;
-        if (this.depth === 2) {
-          this.objectStart = i;
-        }
-      } else if (ch === "}") {
-        if (this.depth === 2 && this.objectStart !== -1) {
-          const slice = this.buffer.slice(this.objectStart, i + 1);
-          this.objectStart = -1;
-          try {
-            extracted.push(JSON.parse(slice));
-          } catch {
-            // Skip malformed slice; fallback parse handles end of stream.
-          }
-        }
-        if (this.depth > 0) {
-          this.depth--;
-        }
-      }
-    }
-
-    if (this.objectStart !== -1) {
-      this.buffer = this.buffer.slice(this.objectStart);
-      this.objectStart = 0;
-      this.scanIndex = this.buffer.length;
-    } else {
-      this.buffer = "";
-      this.scanIndex = 0;
-    }
-
-    return { domain: newDomain, objects: extracted };
-  }
-
-  getDetectedDomain() {
-    return this.detectedDomain;
-  }
-
-  getFullText() {
-    return this.fullText;
-  }
-}
-
-export interface StreamOpenRouterOptions {
+export interface GenerateIdeasOptions {
   input: string;
   avoidIdeas?: string[];
   taste?: TasteProfile;
   count?: number;
-  onDomain?: (domain: string) => void;
-  onIdea?: (idea: RawIdea) => void;
 }
 
-export interface StreamOpenRouterResult {
+export interface GenerateIdeasResult {
   domain: string | null;
   ideas: RawIdea[];
+  modelUsed: string;
 }
 
-export async function streamIdeasFromOpenRouter({
+export async function generateIdeasFromOpenRouter({
   input,
   avoidIdeas = [],
   taste,
   count = IDEA_BATCH_SIZE,
-  onDomain,
-  onIdea,
-}: StreamOpenRouterOptions): Promise<StreamOpenRouterResult> {
+}: GenerateIdeasOptions): Promise<GenerateIdeasResult> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) {
     throw new OpenRouterConfigError(
-      "OPENROUTER_API_KEY is not set. Add it to .env or .env.local and restart the dev server."
+      "OPENROUTER_API_KEY is not set in environment."
     );
   }
 
-  const models = getModelList();
-  const freeRaw = process.env.OPENROUTER_FREE_FALLBACK_MODEL?.trim();
-  const freeFallbacks = freeRaw
-    ? [freeRaw, ...DEFAULT_FREE_FALLBACK_MODELS.filter((m) => m !== freeRaw)]
-    : DEFAULT_FREE_FALLBACK_MODELS;
-
-  const paidSkipped =
-    Date.now() < (globalForBilling.__slopwopPaidExhaustedUntil ?? 0);
-  const attempts: Array<{ freeModel: string | null }> = paidSkipped
-    ? freeFallbacks.map((m) => ({ freeModel: m }))
-    : [{ freeModel: null }, ...freeFallbacks.map((m) => ({ freeModel: m }))];
-
+  const models = getCandidateModels();
   let lastError: Error | null = null;
 
-  for (let attempt = 0; attempt < attempts.length; attempt++) {
-    const activeFreeModel = attempts[attempt].freeModel;
-    const isLastAttempt = attempt === attempts.length - 1;
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const isNemotron = model.includes("nemotron");
+    const isGemma = model.includes("gemma");
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    const emitted: RawIdea[] = [];
-    const seen = new Set<string>();
-    let detectedDomain: string | null = null;
-
-    const payload = activeFreeModel
-      ? {
-          model: activeFreeModel,
-          stream: true,
-          temperature: 0.9,
-          max_tokens: 1800,
-          response_format: { type: "json_object" as const },
-          // Disable hidden thinking on Nemotron so tokens go straight to JSON content.
-          ...(activeFreeModel.includes("nemotron")
-            ? { reasoning: { enabled: false } }
-            : {}),
-          messages: [
-            { role: "system", content: SYSTEM_PROMPT },
-            {
-              role: "user",
-              content: buildUserPrompt(input, count, avoidIdeas, taste),
-            },
-          ],
-        }
-      : {
-          model: models[0],
-          models: models.length > 1 ? models : undefined,
-          stream: true,
-          temperature: 0.9,
-          max_tokens: 1350,
-          response_format: RESPONSE_SCHEMA,
-          messages: [
-            { role: "system", content: SYSTEM_PROMPT },
-            {
-              role: "user",
-              content: buildUserPrompt(input, count, avoidIdeas, taste),
-            },
-          ],
-        };
-
-    const emitDomainOnce = (domain: string | null) => {
-      if (!domain || detectedDomain) return;
-      detectedDomain = domain;
-      onDomain?.(domain);
-    };
-
-    const emitIfNew = (item: RawIdea) => {
-      const key = normalizeIdeaKey(item.idea);
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      emitted.push(item);
-      onIdea?.(item);
-    };
 
     try {
+      const payload = {
+        model,
+        temperature: 0.9,
+        max_tokens: isNemotron ? 1800 : 1500,
+        // Gemma BYOK handles plain prompted JSON more reliably than strict schema mode.
+        ...(isGemma
+          ? {}
+          : { response_format: { type: "json_object" as const } }),
+        // Disable hidden thinking on Nemotron so tokens go straight into JSON content.
+        ...(isNemotron ? { reasoning: { enabled: false } } : {}),
+        messages: [
+          { role: "system", content: SYSTEM_PROMPT },
+          {
+            role: "user",
+            content: buildUserPrompt(input, count, avoidIdeas, taste),
+          },
+        ],
+      };
+
       const res = await fetch(OPENROUTER_URL, {
         method: "POST",
         headers: {
@@ -328,125 +221,78 @@ export async function streamIdeasFromOpenRouter({
         cache: "no-store",
       });
 
+      const body = (await res.json().catch(() => ({}))) as OpenRouterCompletionBody;
+
       if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as OpenRouterStreamChunk;
-        const safeMsg =
-          body.error?.message || `OpenRouter request failed (${res.status}).`;
-        if (res.status === 402 && !activeFreeModel) {
-          globalForBilling.__slopwopPaidExhaustedUntil =
-            Date.now() + PAID_COOLDOWN_MS;
-          lastError = new OpenRouterRequestError(safeMsg, res.status);
+        const msg = body.error?.message || `OpenRouter error (${res.status})`;
+        if (res.status === 404) setModelCooldown(model, COOLDOWN_404_MS);
+        else if (res.status === 402) setModelCooldown(model, COOLDOWN_402_MS);
+        else if (res.status === 429) setModelCooldown(model, COOLDOWN_429_MS);
+        else if (res.status >= 500) setModelCooldown(model, COOLDOWN_5XX_MS);
+
+        lastError = new OpenRouterRequestError(msg, res.status);
+        if (i < models.length - 1) {
+          await sleep(150);
           continue;
         }
-        const retryable =
-          res.status === 429 || res.status >= 500 || res.status === 404;
-        if (retryable && !isLastAttempt) {
-          lastError = new OpenRouterRequestError(safeMsg, res.status);
-          await sleep(200 + Math.random() * 200);
-          continue;
-        }
-        throw new OpenRouterRequestError(safeMsg, res.status);
+        break;
       }
 
-      if (!res.body) {
-        throw new OpenRouterRequestError("OpenRouter returned an empty stream.");
+      if (body.error?.message) {
+        setModelCooldown(model, COOLDOWN_5XX_MS);
+        lastError = new OpenRouterRequestError(body.error.message, 502);
+        continue;
       }
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      const scanner = new StreamingIdeaScanner();
-      let sseBuffer = "";
+      const rawText = extractContentText(body);
+      const parsed = parseJsonFromText(rawText);
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        sseBuffer += decoder.decode(value, { stream: true });
-        let newlineIdx: number;
-
-        while ((newlineIdx = sseBuffer.indexOf("\n")) !== -1) {
-          const line = sseBuffer.slice(0, newlineIdx).trim();
-          sseBuffer = sseBuffer.slice(newlineIdx + 1);
-
-          if (!line.startsWith("data:")) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === "[DONE]") continue;
-
-          let parsedChunk: OpenRouterStreamChunk;
-          try {
-            parsedChunk = JSON.parse(data) as OpenRouterStreamChunk;
-          } catch {
-            continue;
-          }
-
-          if (parsedChunk.error?.message) {
-            throw new OpenRouterRequestError(parsedChunk.error.message, 502);
-          }
-
-          const delta = parsedChunk.choices?.[0]?.delta?.content;
-          if (!delta) continue;
-
-          const { domain, objects } = scanner.push(delta);
-          if (domain) emitDomainOnce(domain);
-
-          for (const obj of objects) {
-            const valid = parseSingleIdea(obj, detectedDomain || input);
-            if (valid) emitIfNew(valid);
-          }
-        }
+      let detectedDomain: string | null = null;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        "domain" in parsed &&
+        typeof parsed.domain === "string"
+      ) {
+        detectedDomain = sanitizeDetectedDomain(parsed.domain);
       }
 
-      emitDomainOnce(scanner.getDetectedDomain());
-
-      if (emitted.length === 0) {
-        const fallbackParsed = parseJsonFallback(scanner.getFullText());
-        if (
-          fallbackParsed &&
-          typeof fallbackParsed === "object" &&
-          "domain" in fallbackParsed &&
-          typeof fallbackParsed.domain === "string"
-        ) {
-          emitDomainOnce(sanitizeDetectedDomain(fallbackParsed.domain));
-        }
-        for (const item of parseIdeasPayload(
-          fallbackParsed,
-          detectedDomain || input
-        )) {
-          emitIfNew(item);
-        }
+      const normalizedIdeas = parseIdeasPayload(parsed, detectedDomain || input);
+      const deduped: RawIdea[] = [];
+      const seen = new Set<string>();
+      for (const item of normalizedIdeas) {
+        const valid = parseSingleIdea(item, detectedDomain || input);
+        if (!valid) continue;
+        const key = normalizeIdeaKey(valid.idea);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        deduped.push(valid);
       }
 
-      if (emitted.length === 0) {
-        throw new OpenRouterRequestError(
-          "OpenRouter did not return any valid ideas matching { field, idea, stack }."
-        );
-      }
-
-      return { domain: detectedDomain, ideas: emitted };
-    } catch (error) {
-      if (error instanceof OpenRouterConfigError) {
-        throw error;
-      }
-      if (emitted.length > 0) {
-        return { domain: detectedDomain, ideas: emitted };
-      }
-      if (error instanceof Error && error.name === "AbortError") {
+      if (deduped.length === 0) {
         lastError = new OpenRouterRequestError(
-          "OpenRouter timed out. Please retry.",
-          504
+          `Model ${model} returned unparseable ideas JSON.`,
+          502
         );
+        continue;
+      }
+
+      return { domain: detectedDomain, ideas: deduped, modelUsed: model };
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        setModelCooldown(model, COOLDOWN_5XX_MS);
+        lastError = new OpenRouterRequestError("OpenRouter timed out.", 504);
       } else if (error instanceof OpenRouterRequestError) {
         lastError = error;
       } else {
         lastError = new OpenRouterRequestError(
-          "Failed to reach OpenRouter. Please retry.",
+          "Failed to reach OpenRouter.",
           502
         );
       }
-
-      if (!isLastAttempt) {
-        await sleep(200 + Math.random() * 200);
-        continue;
+      if (i < models.length - 1) {
+        await sleep(150);
       }
     } finally {
       clearTimeout(timeout);
@@ -455,6 +301,6 @@ export async function streamIdeasFromOpenRouter({
 
   throw (
     lastError ??
-    new OpenRouterRequestError("Failed to generate ideas from OpenRouter.", 502)
+    new OpenRouterRequestError("All OpenRouter models are currently unavailable.", 503)
   );
 }

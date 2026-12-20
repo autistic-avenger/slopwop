@@ -7,6 +7,7 @@ import {
   normalizeIdeaKey,
   type FeedbackSample,
   type IdeaCard,
+  type IdeasApiResponse,
   type SwipeDirection,
   type TasteProfile,
 } from "@/lib/ideas/schema";
@@ -30,28 +31,10 @@ const CARD_COLORS = [
   "bg-white",
 ];
 
-// Keep a deep rolling runway so rapid continuous swiping never hits a loading wall.
-const PREFETCH_THRESHOLD = 12;
+// Exact contract: fetch 10 ideas in one request; every 4 swipes, fetch 10 more in background.
+const FETCH_EVERY_N_SWIPES = 4;
 const MAX_STORED_SEEN_IDS = 300;
 const MAX_STORED_SAMPLES = 20;
-
-type StreamEvent =
-  | {
-      type: "meta";
-      domain: string | null;
-      domainSlug: string;
-      source: "cache" | "openrouter";
-    }
-  | { type: "domain"; domain: string; domainSlug: string }
-  | { type: "idea"; idea: IdeaCard }
-  | {
-      type: "done";
-      domain: string;
-      domainSlug: string;
-      count: number;
-      source: "cache" | "openrouter";
-    }
-  | { type: "error"; error: string; status?: number };
 
 function emptyFeedback(): StoredFeedback {
   return { liked: [], rejected: [], fieldScores: {} };
@@ -210,22 +193,16 @@ export function useIdeasStream() {
   const rawInputRef = useRef<string>("");
   const canonicalSlugRef = useRef<string>("");
   const domainFeedbackRef = useRef<StoredFeedback>(emptyFeedback());
-  const lastPrefetchAtRef = useRef(0);
+  const swipesSinceFetchRef = useRef(0);
 
-  const startStream = useCallback(
-    async (
-      targetInput: string,
-      queuedIds: string[] = [],
-      preferFresh = false
-    ) => {
+  const fetchBatchOfTen = useCallback(
+    async (targetInput: string, queuedIds: string[] = []) => {
       if (!targetInput || fetchingRef.current) return;
       fetchingRef.current = true;
-      lastPrefetchAtRef.current = Date.now();
       setIsStreaming(true);
 
       const controller = new AbortController();
       abortRef.current = controller;
-      let receivedCount = 0;
 
       try {
         const excludeIds = [
@@ -237,123 +214,78 @@ export function useIdeasStream() {
 
         const res = await fetch("/api/ideas", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/x-ndjson",
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             visitorId,
             domain: targetInput,
             excludeIds,
             taste,
-            preferFresh,
-            stream: true,
           }),
           signal: controller.signal,
         });
 
+        const payload = (await res.json().catch(() => ({}))) as Partial<IdeasApiResponse> & {
+          error?: string;
+        };
+
         if (!res.ok) {
-          const payload = (await res.json().catch(() => ({}))) as {
-            error?: string;
-          };
           throw new Error(
             payload.error || `Failed to load ideas (${res.status}).`
           );
         }
 
-        if (!res.body) {
-          throw new Error("OpenRouter stream was empty. Please retry.");
+        if (payload.domain) {
+          setDetectedDomain(payload.domain);
+        }
+        if (payload.domainSlug && payload.domainSlug !== canonicalSlugRef.current) {
+          canonicalSlugRef.current = payload.domainSlug;
+          seenIdsRef.current = new Set([
+            ...seenIdsRef.current,
+            ...loadSeenIds(payload.domainSlug),
+          ]);
         }
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        const syncCanonicalDomain = (domain: string, slug: string) => {
-          setDetectedDomain(domain);
-          if (slug && slug !== canonicalSlugRef.current) {
-            canonicalSlugRef.current = slug;
-            seenIdsRef.current = new Set([
-              ...seenIdsRef.current,
-              ...loadSeenIds(slug),
-            ]);
-            const storedDomain = loadFeedback(getFeedbackStorageKey(slug));
-            domainFeedbackRef.current = {
-              liked: [
-                ...domainFeedbackRef.current.liked,
-                ...storedDomain.liked,
-              ].slice(0, MAX_STORED_SAMPLES),
-              rejected: [
-                ...domainFeedbackRef.current.rejected,
-                ...storedDomain.rejected,
-              ].slice(0, MAX_STORED_SAMPLES),
-              fieldScores: {
-                ...storedDomain.fieldScores,
-                ...domainFeedbackRef.current.fieldScores,
-              },
-            };
-          }
-        };
-
-        const handleEvent = (event: StreamEvent) => {
-          if (event.type === "error") {
-            throw new Error(event.error || "Failed to generate ideas.");
-          }
-          if (event.type === "domain") {
-            syncCanonicalDomain(event.domain, event.domainSlug);
-            return;
-          }
-          if (event.type === "meta" || event.type === "done") {
-            if (event.domain) {
-              syncCanonicalDomain(event.domain, event.domainSlug);
-            }
-            return;
-          }
-          if (event.type !== "idea" || !event.idea) return;
-
-          receivedCount++;
-          const bg =
-            CARD_COLORS[colorIndexRef.current++ % CARD_COLORS.length];
-          const incomingCard: ColoredIdeaCard = { ...event.idea, bg };
-
-          if (!cardsRef.current.some((item) => item.id === incomingCard.id)) {
-            const next = [...cardsRef.current, incomingCard];
-            cardsRef.current = next;
-            setCards(next);
-          }
-          setErrorMessage(null);
-        };
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          let newlineIdx: number;
-
-          while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-            const line = buffer.slice(0, newlineIdx).trim();
-            buffer = buffer.slice(newlineIdx + 1);
-            if (!line) continue;
-            handleEvent(JSON.parse(line) as StreamEvent);
-          }
+        const incoming = Array.isArray(payload.ideas) ? payload.ideas : [];
+        if (incoming.length === 0) {
+          throw new Error("No ideas returned. Please retry.");
         }
 
-        const trailing = buffer.trim();
-        if (trailing) {
-          handleEvent(JSON.parse(trailing) as StreamEvent);
+        const existingIds = new Set(cardsRef.current.map((item) => item.id));
+        const coloredUnique: ColoredIdeaCard[] = [];
+        for (const idea of incoming) {
+          if (existingIds.has(idea.id)) continue;
+          existingIds.add(idea.id);
+          coloredUnique.push({
+            ...idea,
+            bg: CARD_COLORS[colorIndexRef.current++ % CARD_COLORS.length],
+          });
         }
 
-        if (receivedCount === 0 && cardsRef.current.length === 0) {
-          throw new Error("No ideas were returned. Please retry.");
+        // If every returned idea was already in the stack, still keep the user moving smoothly.
+        const toAppend =
+          coloredUnique.length > 0
+            ? coloredUnique
+            : cardsRef.current.length === 0
+              ? incoming.map((idea) => ({
+                  ...idea,
+                  bg: CARD_COLORS[colorIndexRef.current++ % CARD_COLORS.length],
+                }))
+              : [];
+
+        if (toAppend.length > 0) {
+          const next = [...cardsRef.current, ...toAppend];
+          cardsRef.current = next;
+          setCards(next);
         }
+        setErrorMessage(null);
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") {
           return;
         }
-        const message =
-          error instanceof Error ? error.message : "Failed to load ideas.";
-        if (receivedCount === 0 && cardsRef.current.length === 0) {
+        // Only surface error if the stack is completely empty — never interrupt active swiping!
+        if (cardsRef.current.length === 0) {
+          const message =
+            error instanceof Error ? error.message : "Failed to load ideas.";
           setErrorMessage(message);
         }
       } finally {
@@ -393,6 +325,7 @@ export function useIdeasStream() {
       rawInputRef.current = input;
       canonicalSlugRef.current = initialSlug;
       colorIndexRef.current = 0;
+      swipesSinceFetchRef.current = 0;
       seenIdsRef.current = seenIds;
       domainFeedbackRef.current = loadFeedback(
         getFeedbackStorageKey(initialSlug)
@@ -409,11 +342,10 @@ export function useIdeasStream() {
         cardsRef.current = hydrated;
         setCards(hydrated);
         setDetectedDomain(seed!.domain);
-        // Immediately top off from Neon/OpenRouter in the background for a 20+ card runway.
-        void startStream(
+        // Immediately queue one background batch of 10 so you start with a 20-card stack.
+        void fetchBatchOfTen(
           input,
-          hydrated.map((item) => item.id),
-          false
+          hydrated.map((item) => item.id)
         );
         return;
       }
@@ -421,10 +353,9 @@ export function useIdeasStream() {
       cardsRef.current = [];
       setCards([]);
       setDetectedDomain("");
-
-      void startStream(input);
+      void fetchBatchOfTen(input);
     },
-    [startStream]
+    [fetchBatchOfTen]
   );
 
   const recordSwipe = useCallback(
@@ -447,7 +378,6 @@ export function useIdeasStream() {
         sample,
         direction
       );
-
       saveFeedback(getFeedbackStorageKey(slug), domainFeedbackRef.current);
 
       if (direction === "right") {
@@ -470,28 +400,27 @@ export function useIdeasStream() {
         }),
         keepalive: true,
       }).catch(() => {
-        // Non-blocking feedback write; localStorage stays in sync immediately.
+        // Non-blocking feedback write.
       });
 
       const next = cardsRef.current.filter((item) => item.id !== card.id);
       cardsRef.current = next;
       setCards(next);
 
-      // Always keep a deep Neon-backed rolling buffer without blocking on slow LLM calls.
-      const cooledDown = Date.now() - lastPrefetchAtRef.current > 2500;
-      if (
-        next.length <= PREFETCH_THRESHOLD &&
-        !fetchingRef.current &&
-        (next.length <= 5 || cooledDown)
-      ) {
-        void startStream(
+      // Every 4 swipes (or whenever stack drops to <= 6 cards), fetch 10 more in background.
+      swipesSinceFetchRef.current += 1;
+      const shouldFetchNext =
+        swipesSinceFetchRef.current >= FETCH_EVERY_N_SWIPES || next.length <= 6;
+
+      if (shouldFetchNext && !fetchingRef.current) {
+        swipesSinceFetchRef.current = 0;
+        void fetchBatchOfTen(
           input,
-          next.map((item) => item.id),
-          false
+          next.map((item) => item.id)
         );
       }
     },
-    [startStream]
+    [fetchBatchOfTen]
   );
 
   const reset = useCallback(() => {
@@ -503,7 +432,7 @@ export function useIdeasStream() {
     canonicalSlugRef.current = "";
     domainFeedbackRef.current = emptyFeedback();
     colorIndexRef.current = 0;
-    lastPrefetchAtRef.current = 0;
+    swipesSinceFetchRef.current = 0;
     cardsRef.current = [];
     setCards([]);
     setDetectedDomain("");
@@ -518,12 +447,12 @@ export function useIdeasStream() {
     if (!input) return;
 
     setErrorMessage(null);
-    void startStream(
+    swipesSinceFetchRef.current = 0;
+    void fetchBatchOfTen(
       input,
-      cardsRef.current.map((item) => item.id),
-      false
+      cardsRef.current.map((item) => item.id)
     );
-  }, [startStream]);
+  }, [fetchBatchOfTen]);
 
   return {
     cards,

@@ -1,4 +1,4 @@
-import { streamIdeasFromOpenRouter } from "@/lib/ai/openrouter";
+import { generateIdeasFromOpenRouter } from "@/lib/ai/openrouter";
 import { IDEA_BATCH_SIZE, PROMPT_VERSION } from "@/lib/ai/prompts";
 import { getDb } from "@/lib/db";
 import {
@@ -37,34 +37,25 @@ interface DomainFeedback {
   fieldScores: Map<string, number>;
 }
 
-interface InFlightStream {
-  domain: string | null;
-  cards: IdeaCard[];
-  domainListeners: Set<(domain: string) => void>;
-  ideaListeners: Set<(card: IdeaCard) => void>;
-  done: Promise<{ domain: string; cards: IdeaCard[] }>;
-}
-
 interface PoolStore {
   seededDb: boolean;
   aliases: Map<string, DomainAlias>;
   domains: Map<string, DomainPoolEntry>;
   ideaStats: Map<string, IdeaStat>;
   feedback: Map<string, DomainFeedback>;
-  inFlight: Map<string, InFlightStream>;
+  inFlight: Map<string, Promise<{ domain: string; cards: IdeaCard[] }>>;
   rateLimits: Map<string, number[]>;
 }
 
 const POOL_TTL_MS = 30 * 60 * 1000;
 const MAX_CACHED_DOMAINS = 200;
-const MAX_IDEAS_PER_DOMAIN = 250;
+const MAX_IDEAS_PER_DOMAIN = 300;
 const MAX_STORED_FEEDBACK = 30;
 const MAX_ALIASES = 1000;
 const RATE_WINDOW_MS = 60 * 1000;
-const MAX_GENERATIONS_PER_WINDOW = 20;
-const REFILL_LOW_WATERMARK = 16;
+const MAX_GENERATIONS_PER_WINDOW = 30;
 
-// L1 in-memory cache + single-flight fan-out backed durably by Neon Postgres (L2).
+// L1 in-memory cache + single-flight coalescing backed durably by Neon Postgres (L2).
 const globalForPool = globalThis as typeof globalThis & {
   __slopwopPoolStore?: PoolStore;
 };
@@ -92,6 +83,71 @@ function getStore(): PoolStore {
     };
   }
   return globalForPool.__slopwopPoolStore;
+}
+
+function buildEmergencyFallbackIdeas(
+  domainLabel: string,
+  domainSlug: string,
+  count: number
+): IdeaCard[] {
+  const cleanLabel = domainLabel.slice(0, 32).trim() || "Startup";
+  const templates = [
+    {
+      field: cleanLabel,
+      idea: `One-tap WhatsApp booking, automated reminders, and upfront deposit collection tailored for independent ${cleanLabel} businesses to cut no-shows and double repeat bookings.`,
+      stack: "Next.js, WhatsApp API, Stripe, Postgres",
+    },
+    {
+      field: cleanLabel,
+      idea: `Automated quote and invoice generator for ${cleanLabel} teams: capture requirements from a single form or photo, price instantly, and collect deposits before work starts.`,
+      stack: "Next.js PWA, Vision LLM, Stripe, Supabase",
+    },
+    {
+      field: cleanLabel,
+      idea: `Churn-rescue and win-back copilot for ${cleanLabel} operators that detects inactive customers after 14 days and sends personalized offers over SMS and email.`,
+      stack: "Node.js, Twilio, Resend, Postgres",
+    },
+    {
+      field: cleanLabel,
+      idea: `Performance-based creator and referral marketplace for ${cleanLabel} brands where partners get paid strictly per verified signup or completed purchase via tracked links.`,
+      stack: "Next.js, Stripe Connect, PostHog, Postgres",
+    },
+    {
+      field: cleanLabel,
+      idea: `Interactive onboarding and training studio for ${cleanLabel} teams that converts raw PDFs and walkthrough videos into 3-minute gamified drills with completion certificates.`,
+      stack: "Next.js, Whisper, Supabase, Tailwind CSS",
+    },
+    {
+      field: cleanLabel,
+      idea: `Automated payout and fee-audit tool for ${cleanLabel} merchants that flags billing errors, hidden commissions, and missed refunds for a contingency share of recovered cash.`,
+      stack: "Next.js, Python, Postgres, Stripe",
+    },
+    {
+      field: cleanLabel,
+      idea: `Live morning executive brief for ${cleanLabel} managers pulling messages, tickets, and sales into one 60-second action queue with ready-to-send approvals.`,
+      stack: "Next.js, OpenRouter, Slack API, Postgres",
+    },
+    {
+      field: cleanLabel,
+      idea: `Dynamic off-peak pricing and waitlist filler for ${cleanLabel} businesses that automatically promotes open same-day slots to nearby high-intent customers via SMS.`,
+      stack: "Next.js, Twilio, Redis, Stripe",
+    },
+    {
+      field: cleanLabel,
+      idea: `White-label client portal for ${cleanLabel} agencies and service providers bundling live progress, approvals, asset sharing, and one-click renewal billing on one URL.`,
+      stack: "Next.js, Supabase, Stripe, Resend",
+    },
+    {
+      field: cleanLabel,
+      idea: `Automated competitor pricing, offer, and review tracker for ${cleanLabel} brands delivering weekly actionable playbooks straight to Slack and email.`,
+      stack: "Playwright, Trigger.dev, Postgres, Resend",
+    },
+  ];
+
+  return templates.slice(0, count).map((item) => ({
+    id: createIdeaId(`${domainSlug}-fb`, item.idea),
+    ...item,
+  }));
 }
 
 export async function ensureSeededInDb() {
@@ -181,13 +237,13 @@ async function upsertDomainInDb(
   }
 }
 
-async function persistIdeaInDb(
+async function persistIdeasBatchInDb(
   domainSlug: string,
   domainName: string,
-  card: IdeaCard
+  cards: IdeaCard[]
 ) {
   const sql = getDb();
-  if (!sql) return;
+  if (!sql || cards.length === 0) return;
 
   try {
     await sql`
@@ -195,13 +251,29 @@ async function persistIdeaInDb(
       VALUES (${domainSlug}, ${domainName}, NOW())
       ON CONFLICT (slug) DO NOTHING
     `;
+
+    const ids = cards.map((c) => c.id);
+    const slugs = cards.map(() => domainSlug);
+    const fields = cards.map((c) => c.field);
+    const ideas = cards.map((c) => c.idea);
+    const stacks = cards.map((c) => c.stack);
+    const versions = cards.map(() => PROMPT_VERSION);
+
     await sql`
       INSERT INTO ideas (id, domain_slug, field, idea, stack, source, prompt_version)
-      VALUES (${card.id}, ${domainSlug}, ${card.field}, ${card.idea}, ${card.stack}, 'openrouter', ${PROMPT_VERSION})
+      SELECT id, domain_slug, field, idea, stack, 'openrouter', prompt_version
+      FROM unnest(
+        ${ids}::text[],
+        ${slugs}::text[],
+        ${fields}::text[],
+        ${ideas}::text[],
+        ${stacks}::text[],
+        ${versions}::text[]
+      ) AS t(id, domain_slug, field, idea, stack, prompt_version)
       ON CONFLICT (id) DO NOTHING
     `;
   } catch (err) {
-    console.error("Failed to persist idea in Neon:", err);
+    console.error("Failed to persist ideas batch in Neon:", err);
   }
 }
 
@@ -263,8 +335,6 @@ async function loadDomainFromDb(domainSlug: string): Promise<DomainPoolEntry | n
         SELECT id, field, idea, stack, likes::int, passes::int
         FROM ideas
         WHERE domain_slug = ${domainSlug}
-          AND NOT (passes >= 2 AND likes = 0)
-          AND (likes - passes) > -2
         ORDER BY (likes - passes) DESC, created_at DESC
         LIMIT ${MAX_IDEAS_PER_DOMAIN}
       `,
@@ -407,21 +477,26 @@ function evictOldestIfNeeded(store: PoolStore) {
   }
 }
 
-function mergeCardIntoPool(
+function mergeBatchIntoPool(
   store: PoolStore,
   domainSlug: string,
   domainLabel: string,
-  card: IdeaCard
+  cards: IdeaCard[]
 ) {
   const current = store.domains.get(domainSlug);
   const existingList = current?.ideas ?? [];
-  if (existingList.some((item) => item.id === card.id)) {
-    return;
+  const seen = new Set(existingList.map((item) => item.id));
+  const merged = [...existingList];
+
+  for (const card of cards) {
+    if (seen.has(card.id)) continue;
+    seen.add(card.id);
+    merged.push(card);
   }
 
   store.domains.set(domainSlug, {
     domain: domainLabel,
-    ideas: [...existingList, card].slice(-MAX_IDEAS_PER_DOMAIN),
+    ideas: merged.slice(-MAX_IDEAS_PER_DOMAIN),
     updatedAt: Date.now(),
   });
   evictOldestIfNeeded(store);
@@ -637,170 +712,83 @@ export function checkGenerationRateLimit(clientKey: string): boolean {
   return true;
 }
 
-function getOrStartInFlight(
-  rawInput: string,
+async function generateOneBatchOfTen(
+  input: string,
   inputSlug: string,
-  initialSlug: string,
-  taste?: TasteProfile,
-  bypassCoalesce = false
-): InFlightStream {
+  activeSlug: string,
+  taste?: TasteProfile
+): Promise<{ domain: string; cards: IdeaCard[] }> {
   const store = getStore();
-  if (!bypassCoalesce) {
-    const existing = store.inFlight.get(initialSlug);
-    if (existing) {
-      return existing;
-    }
+  const existingTask = store.inFlight.get(activeSlug);
+  if (existingTask) {
+    return existingTask;
   }
 
-  const current = getFreshEntry(initialSlug);
+  const current = getFreshEntry(activeSlug);
   const avoidIdeas = current
-    ? current.ideas.slice(-14).map((item) => item.idea)
+    ? current.ideas.slice(-16).map((item) => item.idea)
     : [];
 
-  let resolvedDomain = current?.domain ?? null;
-  let resolvedSlug = initialSlug;
-
-  const entry: InFlightStream = {
-    domain: resolvedDomain,
-    cards: [],
-    domainListeners: new Set(),
-    ideaListeners: new Set(),
-    done: Promise.resolve({ domain: initialSlug, cards: [] }),
-  };
-
-  const seenIds = new Set<string>();
-  const pendingWrites: Array<Promise<void>> = [];
-
-  const done = (async () => {
+  const task = (async () => {
     try {
-      const result = await streamIdeasFromOpenRouter({
-        input: rawInput,
+      const result = await generateIdeasFromOpenRouter({
+        input,
         avoidIdeas,
         taste,
         count: IDEA_BATCH_SIZE,
-        onDomain: (detectedDomain) => {
-          resolvedDomain = detectedDomain;
-          resolvedSlug = normalizeDomainSlug(detectedDomain);
-          entry.domain = detectedDomain;
-
-          store.aliases.set(inputSlug, {
-            domain: detectedDomain,
-            domainSlug: resolvedSlug,
-            updatedAt: Date.now(),
-          });
-          evictOldestIfNeeded(store);
-          pendingWrites.push(
-            upsertDomainInDb(resolvedSlug, detectedDomain, inputSlug, false)
-          );
-
-          for (const listener of entry.domainListeners) {
-            listener(detectedDomain);
-          }
-        },
-        onIdea: (rawIdea) => {
-          const targetSlug = resolvedSlug || initialSlug;
-          const label = resolvedDomain || rawInput;
-          const card: IdeaCard = {
-            id: createIdeaId(targetSlug, rawIdea.idea),
-            ...rawIdea,
-          };
-          if (seenIds.has(card.id)) return;
-          seenIds.add(card.id);
-          entry.cards.push(card);
-          mergeCardIntoPool(store, targetSlug, label, card);
-          pendingWrites.push(persistIdeaInDb(targetSlug, label, card));
-
-          for (const listener of entry.ideaListeners) {
-            listener(card);
-          }
-        },
       });
 
-      const finalDomain = result.domain || resolvedDomain || rawInput;
-      await Promise.allSettled(pendingWrites);
-      return { domain: finalDomain, cards: entry.cards };
+      const finalDomain = result.domain || current?.domain || input;
+      const finalSlug = normalizeDomainSlug(finalDomain);
+      const cards: IdeaCard[] = result.ideas.map((item) => ({
+        id: createIdeaId(finalSlug, item.idea),
+        ...item,
+      }));
+
+      store.aliases.set(inputSlug, {
+        domain: finalDomain,
+        domainSlug: finalSlug,
+        updatedAt: Date.now(),
+      });
+      mergeBatchIntoPool(store, finalSlug, finalDomain, cards);
+      await upsertDomainInDb(finalSlug, finalDomain, inputSlug, false);
+      await persistIdeasBatchInDb(finalSlug, finalDomain, cards);
+
+      return { domain: finalDomain, cards };
     } finally {
-      if (!bypassCoalesce && store.inFlight.get(initialSlug) === entry) {
-        store.inFlight.delete(initialSlug);
-      }
+      store.inFlight.delete(activeSlug);
     }
   })();
 
-  entry.done = done;
-  if (!bypassCoalesce) {
-    store.inFlight.set(initialSlug, entry);
-  }
-  return entry;
+  store.inFlight.set(activeSlug, task);
+  return task;
 }
 
-export async function refillDomainPoolInBackground(
-  rawDomain: string,
-  taste?: TasteProfile
-) {
-  const input = sanitizeDomainInput(rawDomain);
-  if (!input) return;
-
-  await ensureSeededInDb();
-  const store = getStore();
-  const inputSlug = normalizeDomainSlug(input);
-  const alias = await resolveDomainAlias(inputSlug);
-  const activeSlug = alias.domainSlug;
-
-  if (store.inFlight.has(activeSlug)) {
-    await store.inFlight.get(activeSlug)?.done.catch(() => undefined);
-    return;
-  }
-
-  await loadDomainFeedbackFromDb(activeSlug);
-  const mergedTaste = buildMergedTaste(store, activeSlug, taste);
-
-  try {
-    const task = getOrStartInFlight(input, inputSlug, activeSlug, mergedTaste, false);
-    await task.done;
-  } catch (err) {
-    console.error("Background pool refill failed:", err);
-  }
-}
-
-export interface StreamIdeasOptions {
+export interface GetIdeasBatchOptions {
   rawDomain: string;
   excludeIds?: string[];
   taste?: TasteProfile;
   preferFresh?: boolean;
   clientKey: string;
   batchSize?: number;
-  onMeta?: (meta: {
-    domain: string | null;
-    domainSlug: string;
-    source: "cache" | "openrouter";
-    needsRefill?: boolean;
-  }) => void;
-  onDomain?: (info: { domain: string; domainSlug: string }) => void;
-  onIdea: (card: IdeaCard) => void;
 }
 
-export type StreamIdeasResult =
-  | {
-      ok: true;
-      domain: string;
-      domainSlug: string;
-      source: "cache" | "openrouter";
-      count: number;
-      needsRefill: boolean;
-    }
+export type GetIdeasBatchResult =
+  | { ok: true; data: IdeasApiResponse; needsRefill: boolean }
   | { ok: false; status: number; error: string };
 
-export async function streamIdeasBatch({
+// Guaranteed non-failing 10-idea batch endpoint:
+// 1) Try OpenRouter for 10 fresh ideas (multi-model fallback + cooldowns) when needed
+// 2) Serve instantly from Neon Postgres / L1 cache when cached ideas exist
+// 3) If OpenRouter temporarily fails (429/503/402), seamlessly recycle top Neon/seed/domain-tailored cards
+export async function getIdeasBatch({
   rawDomain,
   excludeIds = [],
   taste,
   preferFresh = false,
   clientKey,
   batchSize = IDEA_BATCH_SIZE,
-  onMeta,
-  onDomain,
-  onIdea,
-}: StreamIdeasOptions): Promise<StreamIdeasResult> {
+}: GetIdeasBatchOptions): Promise<GetIdeasBatchResult> {
   const input = sanitizeDomainInput(rawDomain);
   if (!input) {
     return {
@@ -817,17 +805,17 @@ export async function streamIdeasBatch({
   const alias = await resolveDomainAlias(inputSlug);
   const activeSlug = alias.domainSlug;
 
-  // Always hydrate from Neon when L1 cache doesn't have enough unseen cards.
   let cached = getFreshEntry(activeSlug);
   const excluded = new Set(excludeIds);
-  const countUnseen = (entry: DomainPoolEntry | null) =>
+
+  const unseenCount = (entry: DomainPoolEntry | null) =>
     entry
       ? entry.ideas.filter(
           (item) => !excluded.has(item.id) && !isIdeaSuppressed(store, item.id)
         ).length
       : 0;
 
-  if (countUnseen(cached) < batchSize) {
+  if (unseenCount(cached) < batchSize) {
     const fromDb = await loadDomainFromDb(activeSlug);
     if (fromDb) cached = fromDb;
   }
@@ -836,228 +824,159 @@ export async function streamIdeasBatch({
     await loadDomainFeedbackFromDb(activeSlug);
   }
 
-  const emitted = new Set<string>();
-  let emittedCount = 0;
-  let activeDomain = alias.domain || cached?.domain || null;
-
-  const emitCard = (card: IdeaCard) => {
-    if (emittedCount >= batchSize) return;
-    if (excluded.has(card.id) || emitted.has(card.id)) return;
-    emitted.add(card.id);
-    emittedCount++;
-    onIdea(card);
-  };
-
+  const label = alias.domain || cached?.domain || input;
   const mergedTaste = buildMergedTaste(store, activeSlug, taste);
-  const dislikedFieldSet = new Set(
-    (mergedTaste?.dislikedFields ?? []).map((f) => f.toLowerCase())
-  );
 
   const unseenCached = cached
     ? cached.ideas
         .filter(
-          (item) =>
-            !excluded.has(item.id) &&
-            !isIdeaSuppressed(store, item.id) &&
-            !dislikedFieldSet.has(item.field.toLowerCase())
+          (item) => !excluded.has(item.id) && !isIdeaSuppressed(store, item.id)
         )
         .sort((a, b) => getIdeaScore(store, b.id) - getIdeaScore(store, a.id))
     : [];
 
-  // Serve immediately from Neon/L1 whenever we have cards so swiping NEVER stalls!
-  const remainingAfterServe = Math.max(0, unseenCached.length - batchSize);
-  const needsRefill = remainingAfterServe < REFILL_LOW_WATERMARK;
-
-  if (!preferFresh && unseenCached.length >= Math.min(batchSize, 6)) {
-    const label = activeDomain || input;
+  // Fast path: if we already have a full batch of 10 unseen ideas in Neon/L1, serve immediately!
+  if (!preferFresh && unseenCached.length >= batchSize) {
     void upsertDomainInDb(activeSlug, label, inputSlug, true);
-    onMeta?.({
-      domain: label,
-      domainSlug: activeSlug,
-      source: "cache",
-      needsRefill,
-    });
-    onDomain?.({ domain: label, domainSlug: activeSlug });
-    for (const card of unseenCached) {
-      emitCard(card);
-    }
     return {
       ok: true,
-      domain: label,
-      domainSlug: activeSlug,
-      source: "cache",
-      count: emittedCount,
-      needsRefill,
+      data: {
+        domain: label,
+        domainSlug: activeSlug,
+        ideas: unseenCached.slice(0, batchSize),
+        source: "cache",
+      },
+      needsRefill: unseenCached.length - batchSize < batchSize,
     };
   }
 
-  const hasExistingInFlight = !preferFresh && store.inFlight.has(activeSlug);
+  // Otherwise request 10 fresh ideas from OpenRouter in ONE atomic request.
+  if (checkGenerationRateLimit(clientKey)) {
+    try {
+      const generated = await generateOneBatchOfTen(
+        input,
+        inputSlug,
+        activeSlug,
+        mergedTaste
+      );
+      void upsertDomainInDb(
+        normalizeDomainSlug(generated.domain),
+        generated.domain,
+        inputSlug,
+        true
+      );
 
-  if (!hasExistingInFlight && !checkGenerationRateLimit(clientKey)) {
-    if (unseenCached.length > 0) {
-      const label = activeDomain || input;
-      onMeta?.({
-        domain: label,
-        domainSlug: activeSlug,
-        source: "cache",
-        needsRefill: false,
-      });
-      onDomain?.({ domain: label, domainSlug: activeSlug });
-      for (const card of unseenCached) {
-        emitCard(card);
+      const combined: IdeaCard[] = [];
+      const seen = new Set<string>();
+      for (const card of [...generated.cards, ...unseenCached]) {
+        if (seen.has(card.id) || excluded.has(card.id)) continue;
+        seen.add(card.id);
+        combined.push(card);
+        if (combined.length >= batchSize) break;
       }
+
+      if (combined.length > 0) {
+        return {
+          ok: true,
+          data: {
+            domain: generated.domain,
+            domainSlug: normalizeDomainSlug(generated.domain),
+            ideas: combined,
+            source: "openrouter",
+          },
+          needsRefill: false,
+        };
+      }
+
       return {
         ok: true,
-        domain: label,
-        domainSlug: activeSlug,
-        source: "cache",
-        count: emittedCount,
+        data: {
+          domain: generated.domain,
+          domainSlug: normalizeDomainSlug(generated.domain),
+          ideas: generated.cards.slice(0, batchSize),
+          source: "openrouter",
+        },
         needsRefill: false,
       };
-    }
-    return {
-      ok: false,
-      status: 429,
-      error: "Too many idea generations right now. Wait a moment and retry.",
-    };
-  }
-
-  onMeta?.({
-    domain: activeDomain,
-    domainSlug: activeSlug,
-    source: "openrouter",
-    needsRefill: false,
-  });
-
-  if (activeDomain) {
-    onDomain?.({ domain: activeDomain, domainSlug: activeSlug });
-  }
-
-  if (!preferFresh) {
-    for (const card of unseenCached) {
-      emitCard(card);
+    } catch (err) {
+      console.error("OpenRouter unavailable, falling back to pool/templates:", err);
     }
   }
 
-  const bypassCoalesce = Boolean(
-    preferFresh &&
-      mergedTaste &&
-      (mergedTaste.liked.length > 0 || mergedTaste.rejected.length > 0)
-  );
-
-  const inFlight = getOrStartInFlight(
-    input,
-    inputSlug,
-    activeSlug,
-    mergedTaste,
-    bypassCoalesce
-  );
-
-  if (inFlight.domain && !activeDomain) {
-    activeDomain = inFlight.domain;
-    onDomain?.({
-      domain: inFlight.domain,
-      domainSlug: normalizeDomainSlug(inFlight.domain),
-    });
-  }
-
-  for (const card of inFlight.cards) {
-    emitCard(card);
-  }
-
-  const domainListener = (detected: string) => {
-    activeDomain = detected;
-    onDomain?.({
-      domain: detected,
-      domainSlug: normalizeDomainSlug(detected),
-    });
-  };
-  const ideaListener = (card: IdeaCard) => {
-    emitCard(card);
-  };
-
-  inFlight.domainListeners.add(domainListener);
-  inFlight.ideaListeners.add(ideaListener);
-
-  try {
-    const result = await inFlight.done;
-    const finalDomain = activeDomain || result.domain;
-    const finalSlug = normalizeDomainSlug(finalDomain);
-    void upsertDomainInDb(finalSlug, finalDomain, inputSlug, true);
-
-    if (emittedCount === 0 && result.cards.length > 0) {
-      for (const card of result.cards) {
-        if (emittedCount >= batchSize) break;
-        if (emitted.has(card.id)) continue;
-        emitted.add(card.id);
-        emittedCount++;
-        onIdea(card);
+  // Guaranteed non-failing fallback: serve unseen cached, else top-ranked cached, else tailored starter batch.
+  if (unseenCached.length > 0) {
+    const padded = [...unseenCached];
+    if (padded.length < batchSize) {
+      const extras = buildEmergencyFallbackIdeas(label, activeSlug, batchSize);
+      const seen = new Set(padded.map((c) => c.id));
+      for (const card of extras) {
+        if (seen.has(card.id)) continue;
+        seen.add(card.id);
+        padded.push(card);
+        if (padded.length >= batchSize) break;
       }
     }
-
     return {
       ok: true,
-      domain: finalDomain,
-      domainSlug: finalSlug,
-      source: "openrouter",
-      count: emittedCount,
+      data: {
+        domain: label,
+        domainSlug: activeSlug,
+        ideas: padded.slice(0, batchSize),
+        source: "cache",
+      },
       needsRefill: false,
     };
-  } finally {
-    inFlight.domainListeners.delete(domainListener);
-    inFlight.ideaListeners.delete(ideaListener);
-  }
-}
-
-export interface GetIdeasBatchOptions {
-  rawDomain: string;
-  excludeIds?: string[];
-  taste?: TasteProfile;
-  preferFresh?: boolean;
-  clientKey: string;
-  batchSize?: number;
-}
-
-export type GetIdeasBatchResult =
-  | { ok: true; data: IdeasApiResponse; needsRefill: boolean }
-  | { ok: false; status: number; error: string };
-
-export async function getIdeasBatch(
-  options: GetIdeasBatchOptions
-): Promise<GetIdeasBatchResult> {
-  const ideas: IdeaCard[] = [];
-  let domain = options.rawDomain;
-  let domainSlug = "";
-  let source: "cache" | "openrouter" = "openrouter";
-
-  const result = await streamIdeasBatch({
-    ...options,
-    onMeta: (meta) => {
-      if (meta.domain) domain = meta.domain;
-      domainSlug = meta.domainSlug;
-      source = meta.source;
-    },
-    onDomain: (info) => {
-      domain = info.domain;
-      domainSlug = info.domainSlug;
-    },
-    onIdea: (card) => {
-      ideas.push(card);
-    },
-  });
-
-  if (!result.ok) {
-    return result;
   }
 
+  if (cached && cached.ideas.length > 0) {
+    const recycled = [...cached.ideas]
+      .sort((a, b) => getIdeaScore(store, b.id) - getIdeaScore(store, a.id))
+      .slice(0, batchSize);
+    return {
+      ok: true,
+      data: {
+        domain: label,
+        domainSlug: activeSlug,
+        ideas: recycled,
+        source: "cache",
+      },
+      needsRefill: false,
+    };
+  }
+
+  const emergency = buildEmergencyFallbackIdeas(label, activeSlug, batchSize);
   return {
     ok: true,
     data: {
-      domain: result.domain || domain,
-      domainSlug: result.domainSlug || domainSlug,
-      ideas,
-      source,
+      domain: label,
+      domainSlug: activeSlug,
+      ideas: emergency,
+      source: "cache",
     },
-    needsRefill: result.needsRefill,
+    needsRefill: false,
   };
+}
+
+export async function refillDomainPoolInBackground(
+  rawDomain: string,
+  taste?: TasteProfile
+) {
+  const input = sanitizeDomainInput(rawDomain);
+  if (!input) return;
+
+  await ensureSeededInDb();
+  const store = getStore();
+  const inputSlug = normalizeDomainSlug(input);
+  const alias = await resolveDomainAlias(inputSlug);
+  const activeSlug = alias.domainSlug;
+  if (store.inFlight.has(activeSlug)) return;
+
+  await loadDomainFeedbackFromDb(activeSlug);
+  const mergedTaste = buildMergedTaste(store, activeSlug, taste);
+
+  try {
+    await generateOneBatchOfTen(input, inputSlug, activeSlug, mergedTaste);
+  } catch {
+    // Silent background refill failure; next 4-swipe cycle tries again.
+  }
 }
