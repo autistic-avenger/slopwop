@@ -242,7 +242,7 @@ export default function SwipeDeck() {
     <div
       role="region"
       aria-label="Idea card stack"
-      className="animate-deck-enter motion-reduce:animate-none relative mx-auto mt-10 md:mt-12 h-[380px] sm:h-[440px] w-full max-w-sm"
+      className="animate-deck-enter motion-reduce:animate-none relative mx-auto mt-10 md:mt-12 h-95 sm:h-110 w-full max-w-sm"
     >
       {deck.cards.map((card, index) => {
         const isTop = index === 0;

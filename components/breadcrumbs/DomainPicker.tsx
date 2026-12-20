@@ -25,11 +25,11 @@ function DomainPicker({ onSubmitDomain }: DomainPickerProps) {
         value={domain}
         onChange={(e) => setDomain(e.target.value)}
         placeholder="Enter a domain or problem statement..."
-        className="w-full rounded-none border-2 border-black bg-white px-4 py-3 text-base font-medium text-black placeholder:text-black/45 shadow-[5px_5px_0px_0px_#000] transition-all duration-150 focus:outline-none focus:translate-x-0.5 focus:translate-y-0.5 focus:shadow-[3px_3px_0px_0px_#000]"
+        className="w-full rounded-none border-2 border-black bg-white px-4 py-3 text-base font-medium text-black placeholder:text-black/45 shadow-[5px_5px_0px_0px_#000] transition-all duration-150 focus:outline-none focus:translate-0.5 focus:shadow-[3px_3px_0px_0px_#000]"
       />
       <button
         type="submit"
-        className="cursor-pointer rounded-none border-2 border-black bg-[#ffdf5d] px-6 py-3 text-base font-bold text-black shadow-[5px_5px_0px_0px_#000] transition-all duration-150 hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-[3px_3px_0px_0px_#000] active:translate-x-[5px] active:translate-y-[5px] active:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
+        className="cursor-pointer rounded-none border-2 border-black bg-[#ffdf5d] px-6 py-3 text-base font-bold text-black shadow-[5px_5px_0px_0px_#000] transition-all duration-150 hover:translate-0.5 hover:shadow-[3px_3px_0px_0px_#000] active:translate-1.25 active:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
       >
         Start Swiping...
       </button>
